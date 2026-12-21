@@ -52,6 +52,7 @@ jobs:
           CIBW_ARCHS_WINDOWS: "AMD64"
           CIBW_ARCHS_LINUX: "native"
           MACOSX_DEPLOYMENT_TARGET: "10.15"
+          CIBW_ENVIRONMENT: PIP_ONLY_BINARY=numpy # (the latest version does not have wheels for manylinux2014)
           CIBW_TEST_REQUIRES: pytest
           CIBW_TEST_COMMAND: pytest {project}/interfaces/python/test
       - uses: actions/upload-artifact@v4
