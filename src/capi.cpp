@@ -6,7 +6,24 @@
 template <class F> static pdaqp_status guarded(F f) {
     try { return f(); } catch (...) { return PDAQP_ERROR; }
 }
-static const double *data_or_null(const pdaqp::Vec &v) { return v.empty() ? nullptr : v.data(); }
+template <class T> static const T *data_or_null(const std::vector<T> &v) { return v.empty() ? nullptr : v.data(); }
+
+namespace pdaqp {
+bool ParameterMap::set(int n_parameters, const int *ids, const double *values, int nth) {
+    n = nth;
+    if (!ids) return n_parameters == 0 || n_parameters == nth;
+    n = n_parameters;
+    free_ids.assign(ids, ids + nth);
+    for (int k = 0; k < nth; k++) if (ids[k] < 0 || ids[k] >= n || (k > 0 && ids[k] <= ids[k - 1])) return false;
+    if (n == nth) free_ids.clear();
+    else if (values) fixed.assign(values, values + n);
+    return n == nth || values;
+}
+void ParameterMap::expand(const Vec &th, double *full) const {
+    if (!free_ids.empty()) std::copy(fixed.begin(), fixed.end(), full);
+    for (size_t k = 0; k < th.size(); k++) full[free_ids.empty() ? k : size_t(free_ids[k])] = th[k];
+}
+} // namespace pdaqp
 
 extern "C" {
 int pdaqp_abi_version(void) { return PDAQP_ABI_VERSION; }
@@ -54,6 +71,7 @@ pdaqp_status pdaqp_create_solution(const pdaqp_solution_data *data, pdaqp_soluti
         s->scaling.assign(d.scaling, d.scaling + nth);
         s->center.assign(d.center, d.center + nth);
         for (double x : s->scaling) if (!(x > 0)) return PDAQP_INVALID_INPUT;
+        if (!s->params.set(d.n_parameters, d.free_ids, d.fixed_values, nth)) return PDAQP_INVALID_INPUT;
         for (long long i = 0; i < d.n_regions; i++) {
             const pdaqp_critical_region &r = d.regions[i];
             if (r.n_active < 0 || r.nc < 0 || (r.n_active > 0 && !r.active_set) || (r.nc > 0 && (!r.A || !r.b)) || !r.Z)
@@ -75,7 +93,7 @@ pdaqp_status pdaqp_create_solution(const pdaqp_solution_data *data, pdaqp_soluti
             s->regions.push_back(std::move(cr));
         }
         s->info.status = PDAQP_SOLVED;
-        s->info.nth = nth; s->info.n_out = nz; s->info.n_constraints = p.m;
+        s->info.nth = nth; s->info.n_parameters = s->params.n; s->info.n_out = nz; s->info.n_constraints = p.m;
         s->info.n_regions = d.n_regions;
         s->info.symmetric = d.out_center != nullptr;
         *sol = s.release();
@@ -96,6 +114,7 @@ const double *pdaqp_get_output_limits(const pdaqp_solution *sol) { return sol->p
 const int *pdaqp_get_constraint_ids(const pdaqp_solution *sol) {
     return sol->constraint_ids.empty() ? nullptr : sol->constraint_ids.data();
 }
+const int *pdaqp_get_free_ids(const pdaqp_solution *sol) { return data_or_null(sol->params.free_ids); }
 void pdaqp_free_solution(pdaqp_solution *sol) { delete sol; }
 
 pdaqp_status pdaqp_build_tree(const pdaqp_solution *sol, const pdaqp_tree_options *opts, pdaqp_tree **tree) {
@@ -106,6 +125,7 @@ pdaqp_status pdaqp_build_tree(const pdaqp_solution *sol, const pdaqp_tree_option
         pdaqp_tree_options o;
         if (opts) o = *opts; else pdaqp_default_tree_options(&o);
         auto t = std::make_unique<pdaqp_tree>();
+        t->params = sol->params;
         const pdaqp_status status = pdaqp::build_tree(*sol, o, *t);
         if (status == PDAQP_SOLVED) *tree = t.release();
         return status;
@@ -128,6 +148,7 @@ pdaqp_status pdaqp_create_tree(const pdaqp_tree_data *data, pdaqp_tree **tree) {
             std::copy_n(x, X.v.size(), X.v.begin());
         };
         t->nth = nth; t->n_out = nz; t->n_dual = d.n_dual;
+        if (!t->params.set(d.n_parameters, d.free_ids, d.fixed_values, nth)) return PDAQP_INVALID_INPUT;
         load(t->halfplanes, d.halfplanes, nth + 1, nh);
         load(t->feedbacks, d.feedbacks, nth + 1, nz * nf);
         if (d.n_dual > 0) load(t->duals, d.duals, nth + 1, d.n_dual * nf);
@@ -172,21 +193,23 @@ void pdaqp_get_tree(const pdaqp_tree *t, pdaqp_tree_data *d) {
     *d = {t->nth, t->n_out, t->halfplanes.c, t->n_feedbacks(), int(t->hp_list.size()), t->depth,
           t->halfplanes.v.data(), t->feedbacks.v.data(), t->hp_list.data(), t->children.data(),
           data_or_null(t->clipping.v), t->mirror_id, data_or_null(t->center), data_or_null(t->out_center),
-          t->n_dual, data_or_null(t->duals.v), t->hp_laws.data(), t->hp_amps.data()};
+          t->n_dual, data_or_null(t->duals.v), t->hp_laws.data(), t->hp_amps.data(),
+          t->params.n, data_or_null(t->params.free_ids), data_or_null(t->params.fixed)};
 }
 } // extern "C"
 
-// The value of a'th, where th is mirrored if needed
+// The value of a'th, where th is mirrored if needed, and fixed parameters are ignored
 struct Parameter {
     const pdaqp_tree *t;
     const double *th;
     bool mirrored;
     Parameter(const pdaqp_tree *t, const double *th)
-        : t(t), th(th), mirrored(t->mirror_id >= 0 && th[t->mirror_id] < t->center[t->mirror_id]) {}
+        : t(t), th(th), mirrored(t->mirror_id >= 0 && get(t->mirror_id) < t->center[t->mirror_id]) {}
+    double get(int l) const { return th[t->params.free_ids.empty() ? l : t->params.free_ids[l]]; }
     double value(const double *a) const {
-        if (!mirrored) return pdaqp::dot(a, th, t->nth);
+        if (!mirrored && t->params.free_ids.empty()) return pdaqp::dot(a, th, t->nth);
         double s = 0;
-        for (int l = 0; l < t->nth; l++) s += a[l] * (2 * t->center[l] - th[l]);
+        for (int l = 0; l < t->nth; l++) s += a[l] * (mirrored ? 2 * t->center[l] - get(l) : get(l));
         return s;
     }
     int feedback() const {
@@ -222,10 +245,14 @@ void pdaqp_evaluate_tree_dual(const pdaqp_tree *t, const double *th, double *lam
 }
 pdaqp_status pdaqp_certify_tree(const pdaqp_tree *tree, const pdaqp_solution *sol, double eps, double tol, int num_threads,
                                 pdaqp_certificate *cert, double *th, double *center) {
-    if (!tree || !sol || !cert || tree->nth != sol->prob.nth || tree->n_out != int(sol->prob.out.size()) || !(eps >= 0))
+    if (!tree || !sol || !cert || tree->nth != sol->prob.nth ||
+        tree->params.free_ids != sol->params.free_ids || tree->n_out != int(sol->prob.out.size()) || !(eps >= 0))
         return PDAQP_INVALID_INPUT;
     return guarded([&] {
-        pdaqp::certify_tree(*tree, *sol, eps, tol, pdaqp::thread_count(num_threads), *cert, th, center);
+        pdaqp::Vec th0(tree->nth, 0.0), center0(tree->nth, 0.0);
+        pdaqp::certify_tree(*tree, *sol, eps, tol, pdaqp::thread_count(num_threads), *cert, th0.data(), center0.data());
+        if (th) tree->params.expand(th0, th);
+        if (center) tree->params.expand(center0, center);
         return PDAQP_SOLVED;
     });
 }

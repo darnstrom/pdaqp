@@ -23,12 +23,16 @@ classdef pdaqp < handle
 %    p.plot_regions(); p.plot_solution(id);
 %
 % After solve, the solution is p.CRs(i).z*[theta;1] when p.CRs(i).Ath*theta <= p.CRs(i).bth
+%
+% Parameters with thmin(i) == thmax(i) are fixed, and are eliminated: the critical regions are given in theta(p.free_ids).
+% Trees and generated code still use all parameters, but ignore the values of the fixed ones
 
     properties (SetAccess = protected)
         CRs = [];            % Critical regions
         info = [];           % Information about the solution
         constraint_ids = []; % The original constraint for each constraint that the active sets refer to, where i+numel(b)
                              % is the lower bound of i. (Only for problems with lower bounds or soft constraints)
+        free_ids = [];       % The parameters that are not fixed, which are the ones that the critical regions are given in
         solution = [];       % Handle to the solution
     end
     properties (Access = protected)
@@ -77,8 +81,8 @@ classdef pdaqp < handle
             names = {'eps_zero','lowdim_tol','time_limit','region_limit','chunk_size','remove_redundant','store_dual',...
                 'postcheck_rank','detect_stages','use_symmetry','num_threads','soft_weight','single_soft'};
             settings = pdaqp_options(names,settings);
-            obj.CRs = []; obj.info = []; obj.constraint_ids = []; obj.solution = [];
-            [ptr,obj.info,obj.constraint_ids] = pdaqpmex('solve',obj.problem,settings);
+            obj.CRs = []; obj.info = []; obj.constraint_ids = []; obj.free_ids = []; obj.solution = [];
+            [ptr,obj.info,obj.constraint_ids,obj.free_ids] = pdaqpmex('solve',obj.problem,settings);
             obj.solution = pdaqp_handle(ptr,'free_solution');
             obj.CRs = pdaqpmex('regions',ptr);
             info = obj.info;
@@ -122,7 +126,7 @@ classdef pdaqp < handle
 
         function plot_regions(obj,varargin)
         % Plot the critical regions for two parameters. Options:
-        %    fix_ids: parameters that are fixed (default: all except for the first two)
+        %    fix_ids: parameters that are fixed (default: all except for the first two with thmin < thmax)
         %    fix_vals: values of the fixed parameters (default: 0)
             obj.plot(0,varargin{:});
         end
@@ -137,26 +141,27 @@ classdef pdaqp < handle
     methods (Access = protected)
         function plot(obj,id,varargin)
             if(isempty(obj.CRs)), error('pdaqp:input','There are no regions to plot'); end
-            nth = size(obj.CRs(1).Ath,2);
+            ids = obj.free_ids(:)'; nth = numel(ids);
             o = pdaqp_options({'fix_ids','fix_vals'},varargin{:});
-            if(isempty(o.fix_ids)), o.fix_ids = 3:nth; end
+            if(isempty(o.fix_ids)), o.fix_ids = ids(3:end); end
             if(isempty(o.fix_vals)), o.fix_vals = zeros(numel(o.fix_ids),1); end
-            fixed = o.fix_ids(:)'; free = setdiff(1:nth,fixed);
+            [is_fixed,pos] = ismember(ids,o.fix_ids(:)'); % (the regions are given in the parameters ids)
+            fixed = find(is_fixed); free = find(~is_fixed); fix_vals = reshape(o.fix_vals(pos(fixed)),[],1);
             if(numel(free) ~= 2), error('pdaqp:input','All parameters except for two should be fixed'); end
             colors = lines(numel(obj.CRs));
             newplot();
             for i = 1:numel(obj.CRs)
                 CR = obj.CRs(i);
-                V = pdaqp.vertices(CR.Ath(:,free),CR.bth-CR.Ath(:,fixed)*o.fix_vals(:));
+                V = pdaqp.vertices(CR.Ath(:,free),CR.bth-CR.Ath(:,fixed)*fix_vals);
                 if(size(V,2) < 3), continue; end
                 if(id == 0)
                     patch(V(1,:),V(2,:),colors(i,:));
                 else
-                    z = CR.z(id,free)*V + CR.z(id,fixed)*o.fix_vals(:) + CR.z(id,end);
+                    z = CR.z(id,free)*V + CR.z(id,fixed)*fix_vals + CR.z(id,end);
                     patch(V(1,:),V(2,:),z,colors(i,:));
                 end
             end
-            xlabel(sprintf('\\theta_%d',free(1))); ylabel(sprintf('\\theta_%d',free(2)));
+            xlabel(sprintf('\\theta_%d',ids(free(1)))); ylabel(sprintf('\\theta_%d',ids(free(2))));
             if(id > 0), view(3); zlabel(sprintf('x_%d',id)); grid on; end
         end
     end

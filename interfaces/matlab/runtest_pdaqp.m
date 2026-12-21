@@ -59,6 +59,20 @@ assert(max(p.constraint_ids) == 6);
 z = p.build_tree().evaluate([-1;1]); assert(all(abs(z) <= 1+1e-9));
 assert(all(arrayfun(@(r) isempty(r.AS) || max(r.AS) <= 6,p.CRs)));
 
+% Fixed parameters
+F3 = [F(:,1) randn(n,1) F(:,2)]; B3 = [B(:,1) zeros(m,1) B(:,2)];
+p = pdaqp(H,f,F3,A,b,B3,[lb(1);0.7;lb(2)],[ub(1);0.7;ub(2)]); p.solve();
+q = pdaqp(H,f+0.7*F3(:,2),F,A,b,B,lb,ub); q.solve();
+assert(isequal(p.free_ids(:)',[1 3]) && isequal(q.free_ids(:)',[1 2]) && size(p.CRs(1).Ath,2) == 2);
+tree = p.build_tree(); TH3 = [TH(1,:); 0.7*ones(1,size(TH,2)); TH(2,:)];
+Z = tree.evaluate(TH3); Zq = q.build_tree().evaluate(TH); assert(max(abs(Z(:)-Zq(:))) < 1e-9);
+assert(fails(@() tree.evaluate(TH)) && getfield(tree.certify(),'certified')); %#ok<GFLD>
+if(~exist('OCTAVE_VERSION','builtin'))
+    fig = figure('visible','off');
+    p.plot_solution(1); assert(~isempty(findobj(fig,'type','patch')));
+    close(fig);
+end
+
 % Generated code
 dir = tempname();
 assert(example.codegen('dir',dir,'fname','law','float_type','double'));
@@ -75,7 +89,7 @@ assert(fails(@() example.build_tree('dual',true)));
 info = example.solve(struct('region_limit',1)); assert(strcmp(info.status,'RegionLimitReached'));
 
 % The memory is freed
-clear p example tree clipped CR
+clear p q example tree clipped CR
 if(mislocked('pdaqpmex')), warning('pdaqp:test','Some solutions or trees have not been freed'); end
 fprintf('All tests passed\n');
 end

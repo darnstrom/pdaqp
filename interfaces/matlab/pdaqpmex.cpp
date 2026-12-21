@@ -75,8 +75,15 @@ static void check(pdaqp_status status) {
     if (status == PDAQP_ERROR) mexErrMsgIdAndTxt("pdaqp:error", "Error in the library, or the files could not be written");
 }
 
+/* The parameters that are not fixed (all if ids is NULL) */
+static mxArray *free_ids(const int *ids, int nth) {
+    mxArray *a = mxCreateDoubleMatrix(nth, 1, mxREAL);
+    for (int i = 0; i < nth; i++) mxGetPr(a)[i] = 1 + (ids ? ids[i] : i);
+    return a;
+}
+
 /* ----------------------------------------------- Commands ---------------------------------------------- */
-/* [handle, info, constraint_ids] = pdaqpmex('solve', problem, settings) */
+/* [handle, info, constraint_ids, free_ids] = pdaqpmex('solve', problem, settings) */
 static void solve(int nlhs, mxArray **plhs, const mxArray **prhs) {
     const mxArray *p = prhs[0], *s = prhs[1];
     pdaqp_problem q = {};
@@ -117,6 +124,7 @@ static void solve(int nlhs, mxArray **plhs, const mxArray **prhs) {
         const int *ids = pdaqp_get_constraint_ids(sol);
         plhs[2] = ids ? indices(ids, info.n_constraints, 1) : mxCreateDoubleMatrix(0, 0, mxREAL);
     }
+    if (nlhs > 3) plhs[3] = free_ids(pdaqp_get_free_ids(sol), info.nth);
 }
 
 /* CRs = pdaqpmex('regions', solution), with the regions in the original parameters */
@@ -184,6 +192,7 @@ static mxArray *tree_data(const pdaqp_tree *tree) {
     add(a, "mirror_id", d.mirror_id >= 0 ? mxCreateDoubleScalar(d.mirror_id + 1) : mxCreateDoubleMatrix(0, 0, mxREAL));
     add(a, "center", matrix(d.center, d.center ? d.nth : 0, d.center ? 1 : 0));
     add(a, "out_center", matrix(d.out_center, d.out_center ? d.n_out : 0, d.out_center ? 1 : 0));
+    add(a, "free_ids", free_ids(d.free_ids, d.nth));
     return a;
 }
 
@@ -191,13 +200,13 @@ static mxArray *tree_data(const pdaqp_tree *tree) {
 static mxArray *evaluate(const pdaqp_tree *tree, const mxArray *th, bool dual) {
     pdaqp_tree_data d;
     pdaqp_get_tree(tree, &d);
-    if (!mxIsDouble(th) || mxIsComplex(th) || mxIsSparse(th) || mxGetM(th) != size_t(d.nth))
-        mexErrMsgIdAndTxt("pdaqp:input", "The parameter should be a real vector with %d elements", d.nth);
+    if (!mxIsDouble(th) || mxIsComplex(th) || mxIsSparse(th) || mxGetM(th) != size_t(d.n_parameters))
+        mexErrMsgIdAndTxt("pdaqp:input", "The parameter should be a real vector with %d elements", d.n_parameters);
     if (dual && d.n_dual == 0) mexErrMsgIdAndTxt("pdaqp:input", "The tree does not contain the dual variables");
     const size_t n = dual ? d.n_dual : d.n_out, N = mxGetN(th);
     mxArray *a = mxCreateDoubleMatrix(n, N, mxREAL);
     for (size_t i = 0; i < N; i++)
-        (dual ? pdaqp_evaluate_tree_dual : pdaqp_evaluate_tree)(tree, mxGetPr(th) + i * d.nth, mxGetPr(a) + i * n);
+        (dual ? pdaqp_evaluate_tree_dual : pdaqp_evaluate_tree)(tree, mxGetPr(th) + i * d.n_parameters, mxGetPr(a) + i * n);
     return a;
 }
 
@@ -207,7 +216,7 @@ static mxArray *certify(const mxArray **prhs) {
     pdaqp_tree_data d;
     pdaqp_get_tree(tree, &d);
     pdaqp_certificate c;
-    mxArray *th = mxCreateDoubleMatrix(d.nth, 1, mxREAL);
+    mxArray *th = mxCreateDoubleMatrix(d.n_parameters, 1, mxREAL);
     check(pdaqp_certify_tree(tree, get_ptr<pdaqp_solution>(prhs[1]), mxGetScalar(prhs[2]), mxGetScalar(prhs[3]),
                              int(mxGetScalar(prhs[4])), &c, mxGetPr(th), nullptr));
     const bool found = c.leaf >= 0;

@@ -86,7 +86,7 @@ Mat output_limits(const QP &q) {
 // The problem without fixed parameters, and with constraints that are one-sided. ids are the original constraints
 // (empty if these have not been changed)
 pdaqp_status load_problem(const pdaqp_problem &p, const pdaqp_theta &t, const pdaqp_options &o, QP &q, Theta &T,
-                          std::vector<int> &ids, std::vector<int> &stage_ids) {
+                          std::vector<int> &ids, std::vector<int> &stage_ids, ParameterMap &params) {
     const int n = p.n, m = p.m, ms = p.ms;
     if (n <= 0 || m < 0 || p.nth <= 0 || t.nc < 0 || p.n_out < 0 || ms < 0 || ms > std::min(m, n) || !p.H || !p.F ||
         !t.lb || !t.ub || (m > ms && !p.A) || (m > 0 && !p.b) || (t.nc > 0 && (!t.A || !t.b)) ||
@@ -114,6 +114,7 @@ pdaqp_status load_problem(const pdaqp_problem &p, const pdaqp_theta &t, const pd
     }
     const int nth = int(free_ids.size());
     if (nth == 0) return PDAQP_INVALID_INPUT;
+    params.set(p.nth, fix_ids.empty() ? nullptr : free_ids.data(), t.ub, nth);
     auto reduce = [&](const double *X, const double *x0, int r, Mat &Y, Vec &y) {
         Y = Mat(r, nth); y.assign(r, 0.0);
         if (x0) std::copy_n(x0, r, y.begin());
@@ -565,7 +566,7 @@ pdaqp_status solve(const pdaqp_problem &prob, const pdaqp_theta &t, const pdaqp_
     QP qp;
     Theta T, Tn;
     std::vector<int> stage_ids, mirror;
-    if ((status = load_problem(prob, t, o, qp, T, sol.constraint_ids, stage_ids)) != PDAQP_SOLVED) return status;
+    if ((status = load_problem(prob, t, o, qp, T, sol.constraint_ids, stage_ids, sol.params)) != PDAQP_SOLVED) return status;
     if (qp.m() > 4096) return status = PDAQP_UNSUPPORTED;
     DAQPSettings unused;
     if ((o.n_daqp_settings > 0 && (!o.daqp_setting_names || !o.daqp_setting_values)) || (o.n_AS0 > 0 && !o.AS0) ||
@@ -578,6 +579,7 @@ pdaqp_status solve(const pdaqp_problem &prob, const pdaqp_theta &t, const pdaqp_
     sol.scaling.resize(p.nth);
     for (int k = 0; k < p.nth; k++) sol.scaling[k] = 1 / width[k];
     sol.info.nth = p.nth;
+    sol.info.n_parameters = sol.params.n;
     sol.info.n_out = int(p.out.size());
     sol.info.n_constraints = p.m;
     sol.info.problem_type = p.kind == Kind::LDP ? 0 : p.kind == Kind::QP ? 1 : 2;

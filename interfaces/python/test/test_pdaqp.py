@@ -165,6 +165,76 @@ void *f[] = {{(void*)pdaqp_evaluate, (void*)pdaqp_evaluate_tree, (void*)pdaqp_fe
     assert not hasattr(_lib.lib, 'pdaqp_evaluate') and hasattr(_lib.lib, 'pdaqp_evaluate_tree')
 
 
+@pytest.mark.skipif(shutil.which("cc") is None, reason="no C compiler")
+@pytest.mark.parametrize("options", [{}, {'compress': True}, {'symmetry': True, 'clipping': True}, {'dual': True}])
+@pytest.mark.parametrize("free", [[0, 1, 2], [0, 2], [2, 3], [0, 3], [1]])
+def test_fixed_parameters(tmp_path, options, free):
+    # Compare with a problem where the fixed parameters have been eliminated by hand (the box is symmetric)
+    rng, nth, m = np.random.default_rng(1), 4, 4
+    H, F, B = np.array([[2, 0.5], [0.5, 1]]), rng.standard_normal((2, nth)), 0.2 * rng.standard_normal((m, nth))
+    A, b, f = np.vstack((np.eye(2), rng.standard_normal((2, 2)))), np.ones(m), rng.standard_normal(2)
+    fixed = [i for i in range(nth) if i not in free]
+    lb, ub = -2 * np.ones(nth), 2 * np.ones(nth)
+    lb[fixed] = ub[fixed] = [0.3, -0.4, 0.1][:len(fixed)]
+    if options.get('symmetry'):
+        B[:, fixed], f = 0, -F[:, fixed] @ lb[fixed]
+    Ath, bth = np.ones((1, nth)), np.array([3 + lb[fixed].sum()])
+    extra = {} if options.get('symmetry') else dict(Ath=Ath, bth=bth)
+    p = MPQP(H, f, F, A, b, B, lb, ub, bl=-b, **extra)
+    if extra:
+        extra = dict(Ath=Ath[:, free], bth=bth - Ath[:, fixed] @ lb[fixed])
+    q = MPQP(H, f + F[:, fixed] @ lb[fixed], F[:, free], A, b + B[:, fixed] @ lb[fixed], B[:, free], lb[free], ub[free],
+             bl=-b + B[:, fixed] @ lb[fixed], **extra)
+    p.solve({'store_dual': True})
+    q.solve({'store_dual': True})
+    assert list(p.free_ids) == free and list(q.free_ids) == list(range(len(free)))
+    assert len(p.CRs) == len(q.CRs) >= 3 and p.CRs[0].Ath.shape[1] == len(free)
+    build = {k: v for k, v in options.items() if k != 'compress'}
+    tp, tq = p.build_tree(**build), q.build_tree(**build)
+    assert (tp.mirror_id is not None) == options.get('symmetry', False)
+
+    p.codegen(dir=str(tmp_path), fname='law', float_type='double', **options)
+    subprocess.run(['cc', '-Wall', '-Werror', '-shared', '-fPIC', '-o', str(tmp_path / 'law.so'), str(tmp_path / 'law.c'), '-lm'],
+                   check=True)
+    subprocess.run(['cc', '-Wall', '-Werror', '-o', str(tmp_path / 'example'), str(tmp_path / 'law.c'),
+                    str(tmp_path / 'example.c'), '-lm'], check=True)
+    law, P = ctypes.CDLL(str(tmp_path / 'law.so')).law_evaluate, ctypes.POINTER(ctypes.c_double)
+    n_tested = 0
+    for th in rng.uniform(lb, ub, (200, nth)):
+        if find_region(p, th[free], tol=-1e-6) is None:
+            continue
+        x = tq.evaluate(th[free])
+        th[fixed] = 1e3  # (the values of the fixed parameters are ignored)
+        z, lam = np.zeros(2), np.zeros(2 * m)
+        law(th.ctypes.data_as(P), z.ctypes.data_as(P), lam.ctypes.data_as(P))
+        assert np.allclose(tp.evaluate(th), x) and np.allclose(z, x)
+        if options.get('dual'):
+            assert np.allclose(tp.evaluate_dual(th), tq.evaluate_dual(th[free])) and np.allclose(lam, tq.evaluate_dual(th[free]))
+        n_tested += 1
+    assert n_tested > 50
+    c = p.build_tree(max_error=0.05).certify()
+    if c.theta is not None:
+        assert len(c.theta) == nth and np.allclose(c.theta[fixed], lb[fixed])
+        assert np.all(c.theta >= lb - 1e-6) and np.all(c.theta <= ub + 1e-6)
+    with pytest.raises(ValueError):
+        tp.evaluate(np.zeros(nth + 1))
+
+
+def test_plot_with_fixed_parameters():
+    pytest.importorskip("plotly")
+    rng = np.random.default_rng(0)
+    F, lb, ub = rng.standard_normal((2, 4)), np.array([-3, 0.5, -3, -3]), np.array([3, 0.5, 3, 3])
+    p = MPQP(np.eye(2), np.zeros(2), F, np.eye(2), np.ones(2), np.zeros((2, 4)), lb, ub, bl=-np.ones(2))
+    p.solve()
+    axes = p.plot_solution(show=False).layout.scene
+    assert axes.xaxis.title.text == 'Parameter 0' and axes.yaxis.title.text == 'Parameter 2'
+    fig = p.plot_solution(fix_ids=[2], fix_vals=[0.4], show=False)
+    assert fig.layout.scene.xaxis.title.text == 'Parameter 0' and fig.layout.scene.yaxis.title.text == 'Parameter 3'
+    for trace in fig.data:
+        for x, y, z in zip(trace.x, trace.y, trace.z):
+            assert np.isclose(z, np.clip(-F[0] @ [x, 0.5, 0.4, y], -1, 1))
+
+
 def test_settings_and_errors():
     q = random_mpqp(0)
     p = MPQP(**q)

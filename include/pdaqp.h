@@ -121,11 +121,12 @@ typedef struct {
     double solve_time;      /* Exploration */
     double total_time;      /* Including the setup */
     long long n_regions, n_explored, n_lps;
-    int nth, n_out;         /* (fixed parameters, lb = ub, are eliminated => nth might decrease) */
+    int nth, n_out;         /* nth: number of free parameters (parameters with lb = ub are fixed, and are eliminated) */
     int symmetric;
     int n_constraints;      /* Number of (one-sided) constraints */
     int used_stages;
     int problem_type;       /* 0: H is positive definite, 1: H is singular, 2: variational inequality */
+    int n_parameters;       /* Including the fixed parameters */
 } pdaqp_info;
 
 typedef struct {            /* {th : A'th <= b}, z = Z'[th;1], lam = Lam'[th;1] */
@@ -146,6 +147,10 @@ typedef struct {
     const double *out_center;       /* n_out, if z(th)-out_center only changes sign when th-center does (NULL: otherwise) */
     long long n_regions;
     const pdaqp_critical_region *regions;
+    /* Only if some parameters are fixed (0 and NULL otherwise) */
+    int n_parameters;               /* Including the fixed parameters */
+    const int *free_ids;            /* nth: the parameters that are not fixed */
+    const double *fixed_values;     /* n_parameters: values of the fixed parameters (other elements are not used) */
 } pdaqp_solution_data;
 
 typedef struct {
@@ -164,6 +169,9 @@ typedef struct {
                                  laws). Law f*n_out+k is output k of feedback f, followed by the lower, and then the
                                  upper, limits of the outputs */
     const double *hp_amps;    /* n_halfplanes: sensitivity to rounding errors in the laws */
+    int n_parameters;         /* See pdaqp_solution_data. All other data is for the nth free parameters */
+    const int *free_ids;
+    const double *fixed_values;
 } pdaqp_tree_data;
 
 typedef struct {
@@ -197,6 +205,8 @@ PDAQP_API void pdaqp_get_info(const pdaqp_solution *sol, pdaqp_info *info);
 /* Regions are given in the parameters scaling.*(th-center), which are in [-1,1] */
 PDAQP_API int pdaqp_get_region(const pdaqp_solution *sol, long long i, pdaqp_critical_region *region);
 PDAQP_API void pdaqp_get_transform(const pdaqp_solution *sol, const double **scaling, const double **center);
+/* The nth parameters that are not fixed, which are the parameters that the regions are given in. NULL if none are fixed */
+PDAQP_API const int *pdaqp_get_free_ids(const pdaqp_solution *sol);
 /* Limits of the outputs: n_out x 2 (+-1e30 if there is no limit) */
 PDAQP_API const double *pdaqp_get_output_limits(const pdaqp_solution *sol);
 /* For problems with bl, ms, or is_soft: the original constraint i (i+m if it is the lower bound) of each constraint.
@@ -209,11 +219,12 @@ PDAQP_API pdaqp_status pdaqp_build_tree(const pdaqp_solution *sol, const pdaqp_t
  * not used, hp_laws and hp_amps can be NULL, and laws that do not correspond to the halfplanes are ignored) */
 PDAQP_API pdaqp_status pdaqp_create_tree(const pdaqp_tree_data *data, pdaqp_tree **tree);
 PDAQP_API void pdaqp_get_tree(const pdaqp_tree *tree, pdaqp_tree_data *data);
+/* th contains all parameters, also the fixed ones (their values are not used, since the tree is only valid for lb = ub) */
 PDAQP_API void pdaqp_evaluate_tree(const pdaqp_tree *tree, const double *th, double *z);
 PDAQP_API void pdaqp_evaluate_tree_dual(const pdaqp_tree *tree, const double *th, double *lam);
 /* The largest error of the tree over all regions, except for sets with a radius (in normalized parameters) below eps
- * (recommended: 1e-8). th (nth, or NULL) is set to the parameter with the largest error, and
- * center (nth, or NULL) to the center of the largest ball in the intersection of the leaf and the region */
+ * (recommended: 1e-8). th (n_parameters, or NULL) is set to the parameter with the largest error, and
+ * center (n_parameters, or NULL) to the center of the largest ball in the intersection of the leaf and the region */
 PDAQP_API pdaqp_status pdaqp_certify_tree(const pdaqp_tree *tree, const pdaqp_solution *sol, double eps, double tol,
         int num_threads, pdaqp_certificate *cert, double *th, double *center);
 PDAQP_API void pdaqp_default_codegen_options(pdaqp_codegen_options *opts);

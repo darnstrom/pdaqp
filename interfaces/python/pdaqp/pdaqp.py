@@ -79,6 +79,10 @@ def _array(ptr, shape):
     return np.ctypeslib.as_array(ptr, shape=tuple(int(s) for s in shape)).copy()
 
 
+def _free_ids(ptr, nth):
+    return _array(ptr, (nth,)).astype(int) if ptr else np.arange(nth)
+
+
 def _check(status):
     if status == -1:
         raise ValueError('The problem is not supported (H has to be positive semidefinite or nonsymmetric)')
@@ -103,6 +107,8 @@ class BinarySearchTree:
         clipping: lower and upper limits of the outputs, which are clipped after the leaf node is evaluated (None if not used)
         mirror_id: if this is not None, the tree is for theta[mirror_id] >= center[mirror_id]. The solution for other
             parameters is 2*out_center - z(2*center-theta)
+        free_ids: the parameters that are not fixed. The nodes, mirror_id, and center are for theta[free_ids], while the
+            methods use all parameters (where the values of the fixed ones are ignored)
     """
 
     def __init__(self, handle, solution):
@@ -111,7 +117,8 @@ class BinarySearchTree:
         d = _lib.TreeData()
         lib.pdaqp_get_tree(handle, ct.byref(d))
         N, nf, nth = d.n_nodes, d.n_feedbacks, d.nth
-        self.depth, self._n_out, self._n_dual, self._nth = d.depth, d.n_out, d.n_dual, nth
+        self.depth, self._n_out, self._n_dual, self._n_parameters = d.depth, d.n_out, d.n_dual, d.n_parameters
+        self.free_ids = _free_ids(d.free_ids, nth)
         halfplanes = _array(d.halfplanes, (d.n_halfplanes, nth + 1))
         feedbacks = _array(d.feedbacks, (nf, d.n_out, nth + 1))
         self.clipping = _array(d.clipping, (2, d.n_out)) if d.clipping else None
@@ -134,8 +141,8 @@ class BinarySearchTree:
 
     def _evaluate(self, f, parameter, n):
         th = np.array(parameter, dtype=float).ravel()
-        if len(th) != self._nth:
-            raise ValueError(f'The parameter should have {self._nth} elements')
+        if len(th) != self._n_parameters:
+            raise ValueError(f'The parameter should have {self._n_parameters} elements')
         out = np.zeros(n)
         f(self._handle, th.ctypes.data_as(D), out.ctypes.data_as(D))
         return out
@@ -155,7 +162,7 @@ class BinarySearchTree:
 
         Sets that do not contain a ball with radius eps (for parameters that are scaled to [-1,1]) are ignored.
         """
-        c, th = _lib.CertificateData(), np.zeros(self._nth)
+        c, th = _lib.CertificateData(), np.zeros(self._n_parameters)
         _check(lib.pdaqp_certify_tree(self._handle, self._solution._handle, eps, tol, num_threads, ct.byref(c),
                                       th.ctypes.data_as(D), None))
         found = c.leaf >= 0
@@ -201,6 +208,9 @@ class _Solution:
         i = self._info
         return SolutionInfo(STATUS[i.status], i.solve_time, i.n_regions, i.n_lps, i.n_explored, bool(i.used_stages))
 
+    def free_ids(self):
+        return _free_ids(lib.pdaqp_get_free_ids(self._handle), self._info.nth)
+
     def constraint_ids(self):
         ids = lib.pdaqp_get_constraint_ids(self._handle)
         return _array(ids, (self._info.n_constraints,)) if ids else None
@@ -238,6 +248,9 @@ class MPQP:
     The parameter theta is in the set
     TH0 defined by  thmin<= theta <=thmax
 
+    Parameters with thmin == thmax are fixed, and are eliminated: the critical regions are given in theta[free_ids].
+    Trees and generated code still use all parameters, but ignore the values of the fixed ones.
+
     If H is nonsymmetric, the affine variational inequality for the mapping H x + f + F theta is solved instead.
     LPs are given by H = 0. All indices start from zero.
 
@@ -260,6 +273,7 @@ class MPQP:
         solution_info: Information from the solving process
         constraint_ids: The original constraint for each constraint that the active sets refer to, where i+len(b) is
             the lower bound of constraint i. Only used if there are lower bounds or soft constraints (None otherwise).
+        free_ids: The parameters that are not fixed, which are the ones that the critical regions are given in
     """
 
     def __init__(self, H, f, F, A, b, B, thmin, thmax, bounds_table=None, out_inds=None, eq_inds=None, bl=None,
@@ -271,6 +285,7 @@ class MPQP:
         self.solution = None
         self.solution_info = None
         self.constraint_ids = None
+        self.free_ids = None
 
     def solve(self, settings=None):
         """ Computes the explicit solution to the mpQP.
@@ -346,7 +361,7 @@ class MPQP:
             o.daqp_setting_names = (ct.c_char_p * len(daqp_settings))(*(key.encode() for key in daqp_settings))
             o.daqp_setting_values = ptr(list(daqp_settings.values()), (len(daqp_settings),))
 
-        self.solution = self.solution_info = self.CRs = self.constraint_ids = None
+        self.solution = self.solution_info = self.CRs = self.constraint_ids = self.free_ids = None
         handle = ct.c_void_p()
         with _lib.Interruptible(o, verbose):
             status = lib.pdaqp_solve(ct.byref(prob), ct.byref(theta), ct.byref(o), ct.byref(handle))
@@ -354,6 +369,7 @@ class MPQP:
         self.solution = _Solution(handle)
         self.solution_info = self.solution.info()
         self.constraint_ids = self.solution.constraint_ids()
+        self.free_ids = self.solution.free_ids()
         self.CRs = self.solution.regions()
 
     def plot_regions(self, fix_ids=None, fix_vals=None, backend='plotly', show=True):
@@ -361,7 +377,7 @@ class MPQP:
 
         Args:
             fix_ids: ids of parameters to fix. Defaults to all ids except
-              the first and second.
+              the first and second (of those with thmin < thmax).
             fix_vals: Corresponding values for the fixed parameters. Defaults to 0.
             backend: only plotly is supported.
             show: display the figure.
@@ -377,7 +393,7 @@ class MPQP:
             z_id: id of the component of the solution to plot.
               Defaults to the first component
             fix_ids: ids of parameters to fix. Defaults to all ids except
-              the first and second.
+              the first and second (of those with thmin < thmax).
             fix_vals: Corresponding values for the fixed parameters. Defaults to 0.
             backend: only plotly is supported.
             show: display the figure.
@@ -390,7 +406,7 @@ class MPQP:
         if backend != 'plotly':
             raise ValueError(f'The plotting backend {backend} is not supported (use plotly)')
         self._check_solved()
-        fig = plot(self.CRs, out_id=z_id, fix_ids=fix_ids, fix_vals=fix_vals)
+        fig = plot(self.CRs, out_id=z_id, fix_ids=fix_ids, fix_vals=fix_vals, free_ids=self.free_ids)
         if show and fig is not None:
             fig.show()
         return fig

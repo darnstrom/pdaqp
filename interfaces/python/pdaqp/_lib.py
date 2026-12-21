@@ -30,12 +30,12 @@ TreeOptions = _struct(
 Info = _struct(
     "Info", status=ct.c_int, solve_time=ct.c_double, total_time=ct.c_double, n_regions=ct.c_longlong,
     n_explored=ct.c_longlong, n_lps=ct.c_longlong, nth=ct.c_int, n_out=ct.c_int, symmetric=ct.c_int, n_constraints=ct.c_int,
-    used_stages=ct.c_int, problem_type=ct.c_int)
+    used_stages=ct.c_int, problem_type=ct.c_int, n_parameters=ct.c_int)
 Region = _struct("Region", n_active=ct.c_int, nc=ct.c_int, active_set=I, A=D, b=D, Z=D, Lam=D, th=D)
 TreeData = _struct(
     "TreeData", nth=ct.c_int, n_out=ct.c_int, n_halfplanes=ct.c_int, n_feedbacks=ct.c_int, n_nodes=ct.c_int, depth=ct.c_int,
     halfplanes=D, feedbacks=D, hp_list=I, children=I, clipping=D, mirror_id=ct.c_int, center=D, out_center=D,
-    n_dual=ct.c_int, duals=D, hp_laws=I, hp_amps=D)
+    n_dual=ct.c_int, duals=D, hp_laws=I, hp_amps=D, n_parameters=ct.c_int, free_ids=I, fixed_values=D)
 CodegenOptions = _struct("CodegenOptions", float_type=ct.c_char_p, c_float_store=ct.c_char_p, int_type=ct.c_char_p,
                          compress=ct.c_int, store_transpose=ct.c_int, store_offset=ct.c_int)
 CertificateData = _struct(
@@ -57,6 +57,7 @@ def _load():
         "pdaqp_get_region": (ct.c_int, [P, ct.c_longlong, ct.POINTER(Region)]),
         "pdaqp_get_transform": (None, [P, ct.POINTER(D), ct.POINTER(D)]),
         "pdaqp_get_constraint_ids": (I, [P]),
+        "pdaqp_get_free_ids": (I, [P]),
         "pdaqp_free_solution": (None, [P]),
         "pdaqp_build_tree": (ct.c_int, [P, ct.POINTER(TreeOptions), ct.POINTER(P)]),
         "pdaqp_get_tree": (None, [P, ct.POINTER(TreeData)]),

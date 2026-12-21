@@ -238,12 +238,25 @@ bool stagewise(const QP &qp, const Theta &T0, const Problem &p, const Theta &T, 
                const pdaqp_options &o, std::vector<int> mirror, Clock::time_point t0, double max_work, StagewiseResult &out);
 } // namespace pdaqp
 
+namespace pdaqp {
+// The parameters without the ones that are fixed (free_ids and fixed are empty if there are none)
+struct ParameterMap {
+    int n = 0; // including the fixed parameters
+    std::vector<int> free_ids;
+    Vec fixed;
+    // Returns false if the data is invalid
+    bool set(int n_parameters, const int *ids, const double *values, int nth);
+    void expand(const Vec &th, double *full) const;
+};
+} // namespace pdaqp
+
 struct pdaqp_solution {
     pdaqp::Problem prob;
     std::vector<pdaqp::Region> regions;
     pdaqp::Vec scaling, center;
     pdaqp_info info{};
     std::vector<int> constraint_ids;
+    pdaqp::ParameterMap params;
 };
 
 struct pdaqp_tree {
@@ -257,6 +270,7 @@ struct pdaqp_tree {
     pdaqp::Mat duals; // (nth+1) x (n_dual*n_feedbacks)
     std::vector<int> hp_laws;
     pdaqp::Vec hp_amps;
+    pdaqp::ParameterMap params;
     int n_feedbacks() const { return feedbacks.c / n_out; }
 };
 

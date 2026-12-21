@@ -41,7 +41,7 @@ def slice_region(A,b,ids,vals=None,tol=1e-10):
             return np.zeros((0,len(keep_ids))), np.zeros(0)
     return Aslice, bslice
 
-def plot(CRs, out_id = None, fix_ids=None, fix_vals=None):
+def plot(CRs, out_id = None, fix_ids=None, fix_vals=None, free_ids=None):
     if not plotly_available:
         raise ImportError("plotly is required for plotting (pip install pdaqp[plot])")
     N = len(CRs) 
@@ -49,8 +49,13 @@ def plot(CRs, out_id = None, fix_ids=None, fix_vals=None):
         print("No regions to plot")
         return
     nth= np.shape(CRs[0].Ath)[1]
-    if fix_ids is None: fix_ids = range(2,nth) 
+    # The regions are given in theta[param_ids]
+    param_ids = list(range(nth)) if free_ids is None else [int(i) for i in free_ids]
+    if fix_ids is None: fix_ids = param_ids[2:]
     if fix_vals is None: fix_vals = np.zeros(len(fix_ids))
+    vals = dict(zip([int(i) for i in fix_ids],fix_vals))
+    fix_ids = [k for k,i in enumerate(param_ids) if i in vals]
+    fix_vals = np.array([vals[param_ids[k]] for k in fix_ids])
     free_ids= list(set(range(nth))-set(fix_ids))
     nfree = nth-len(fix_ids)
     if not nfree ==2: 
@@ -69,8 +74,8 @@ def plot(CRs, out_id = None, fix_ids=None, fix_vals=None):
                                      name=f'<b>Region {i}</b><br>Active set: '+str(CRs[i].AS), 
                                      hoverinfo='text'))
         fig.update_layout(showlegend=False,
-                          xaxis_title=r'$\huge\theta_{'+str(free_ids[0])+'}$',
-                          yaxis_title=r'$\huge\theta_{'+str(free_ids[1])+'}$',
+                          xaxis_title=r'$\huge\theta_{'+str(param_ids[free_ids[0]])+'}$',
+                          yaxis_title=r'$\huge\theta_{'+str(param_ids[free_ids[1]])+'}$',
                           font=dict(size=28),
                           )
     else: # Plot the feedback
@@ -86,8 +91,8 @@ def plot(CRs, out_id = None, fix_ids=None, fix_vals=None):
         #fig.update_layout(zaxis_title=r'$x_{'+str(out_id)+'}$')
         fig.update_layout(showlegend=False,
                           scene=dict(
-                              xaxis=dict(title='Parameter '+str(free_ids[0])),
-                              yaxis=dict(title='Parameter '+str(free_ids[1])),
+                              xaxis=dict(title='Parameter '+str(param_ids[free_ids[0]])),
+                              yaxis=dict(title='Parameter '+str(param_ids[free_ids[1]])),
                               zaxis=dict(title='Minimizer '+str(out_id)),
                               )
                           )

@@ -185,9 +185,11 @@ pdaqp_status codegen(const pdaqp_tree &t, const string &dir, const string &fname
     if (max_index > int_max) return PDAQP_INVALID_INPUT;
     const TreeData data = tree_data(t, o.compress, store_type, int_max);
     const bool has_dual = t.n_dual > 0, has_clipping = !t.clipping.v.empty(), mirrored = t.mirror_id >= 0;
+    const bool has_fixed = !t.params.free_ids.empty(); // (parameter then also contains parameters that are fixed)
+    const int n_params = t.params.n;
     string FNAME = fname;
     for (char &c : FNAME) c = char(std::toupper((unsigned char)c));
-    auto fill = [&](string s) { return replace_all(replace_all(s, "$N", FNAME + "_N_PARAMETER"), "$F", fname); };
+    auto fill = [&](string s) { return replace_all(replace_all(s, "$N", FNAME + (has_fixed ? "_N_FREE" : "_N_PARAMETER")), "$F", fname); };
 
     create_directories(dir);
     const string path = dir.empty() ? "" : dir + "/";
@@ -196,8 +198,9 @@ pdaqp_status codegen(const pdaqp_tree &t, const string &dir, const string &fname
     const string args = has_dual ? "c_float* solution, c_float* dual" : "c_float* solution";
     h << "#ifndef " << FNAME << "_H\n#define " << FNAME << "_H\n\n"
       << "typedef " << float_type << " c_float;\ntypedef " << store_type << " c_float_store;\ntypedef " << int_type << " c_int;\n"
-      << "#define " << FNAME << "_N_PARAMETER " << nth << "\n#define " << FNAME << "_N_SOLUTION " << nz << "\n"
+      << "#define " << FNAME << "_N_PARAMETER " << n_params << "\n#define " << FNAME << "_N_SOLUTION " << nz << "\n"
       << "#define " << FNAME << "_N_NODES " << n_nodes << "\n\n";
+    if (has_fixed) h << "// Parameters that are not fixed. The values of the fixed parameters are not used\n#define " << FNAME << "_N_FREE " << nth << "\n\n";
     if (has_dual) h << "#define " << FNAME << "_N_CONSTRAINTS " << t.n_dual << "\n\n";
     h << "void " << fname << "_evaluate(c_float* parameter, " << args << ");\n"
       << "extern c_float_store " << fname << "_feedbacks[" << data.feedbacks.size() << "];\n";
@@ -227,6 +230,7 @@ pdaqp_status codegen(const pdaqp_tree &t, const string &dir, const string &fname
         write_array(f, data.children, fname + "_children", "c_int");
     } else write_array(f, data.sequence, fname + "_tree", "c_int");
 
+    if (has_fixed) write_array(f, std::vector<long long>(t.params.free_ids.begin(), t.params.free_ids.end()), fname + "_free_ids", "int");
     // Mirroring of the parameter and the solution, if the tree only contains half of the parameters
     auto is_zero = [](const Vec &v) { return std::all_of(v.begin(), v.end(), [](double x) { return x == 0; }); };
     const bool centered = is_zero(t.center) && is_zero(t.out_center);
@@ -239,6 +243,9 @@ pdaqp_status codegen(const pdaqp_tree &t, const string &dir, const string &fname
     std::ostringstream c;
     c << "void $F_evaluate(c_float* parameter, " << args << "){\n"
       << "    int i,j,disp;\n    int id;\n" << (n_nodes > 0 ? "    int hp,below;\n" : "") << "    c_float val;\n";
+    if (has_fixed)
+        c << "    // Remove the fixed parameters\n    c_float free_parameter[$N];\n"
+          << "    for(i=0; i < $N; i++)\n        free_parameter[i] = parameter[$F_free_ids[i]];\n    parameter = free_parameter;\n";
     if (mirrored)
         c << "    // The tree only contains half of the parameters -> mirror the others\n"
           << "    c_float mirrored[" << nth << "];\n    const int is_mirrored = "
@@ -270,11 +277,11 @@ pdaqp_status codegen(const pdaqp_tree &t, const string &dir, const string &fname
     // Simple example
     std::ofstream e(path + "example.c");
     e << "#include \"" << fname << ".h\"\n#include <stdio.h>\n\nint main(void){\n"
-      << "    c_float solution[" << nz << "];\n    c_float parameter[" << nth << "];\n";
+      << "    c_float solution[" << nz << "];\n    c_float parameter[" << n_params << "];\n";
     if (has_dual) e << "    c_float dual[" << t.n_dual << "];\n";
-    e << "\n    int i;\n    // Initialize parameter\n    for(i=0; i< " << nth << "; i++)\n        parameter[i] = 0;\n\n"
+    e << "\n    int i;\n    // Initialize parameter\n    for(i=0; i< " << n_params << "; i++)\n        parameter[i] = 0;\n\n"
       << "    // Get the solution at the parameter\n    " << fname << "_evaluate(parameter,solution" << (has_dual ? ",dual" : "") << ");\n\n"
-      << "    printf(\"For the parameter\\n\");\n    for(i=0; i< " << nth << "; i++)\n        printf(\"%f\\n\",(double)parameter[i]);\n"
+      << "    printf(\"For the parameter\\n\");\n    for(i=0; i< " << n_params << "; i++)\n        printf(\"%f\\n\",(double)parameter[i]);\n"
       << "    printf(\"the solution is\\n\");\n    for(i=0; i< " << nz << "; i++)\n        printf(\"%f\\n\",(double)solution[i]);\n    return 0;\n}\n";
     h.close(); f.close(); e.close();
     return h && f && e ? PDAQP_SOLVED : PDAQP_ERROR;

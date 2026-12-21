@@ -9,7 +9,8 @@ classdef pdaqp_tree < handle
     properties (SetAccess = protected)
         % Struct with the tree. Node i is an internal node if i <= numel(hp_list), with the halfplane h =
         % halfplanes(hp_list(i),:). The next node is children(1,i) if h(1:end-1)*theta > h(end), and children(2,i) otherwise.
-        % Other nodes are leaves with the solution feedbacks{i-numel(hp_list)}*[theta;1]
+        % Other nodes are leaves with the solution feedbacks{i-numel(hp_list)}*[theta;1]. Here, theta only contains the
+        % parameters in free_ids (the ones with thmin < thmax)
         data;
     end
     properties (Access = protected)
