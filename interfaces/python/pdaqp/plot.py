@@ -1,7 +1,6 @@
 import numpy as np
 from math import atan2
 
-import warnings
 try:
     import plotly.graph_objects as go
     plotly_available = True
@@ -16,10 +15,11 @@ def vrep_2d(A,b,tol = 1e-10):
         for j in range(i+1,m):
             try:
                 v = np.linalg.solve(A[[i,j],:],b[[i,j]])
-            except:# is singular
-                continue 
+            except np.linalg.LinAlgError: # is singular
+                continue
             if np.max(A@v-b) < tol:
                 vs.append(v.flatten())
+    if len(vs) == 0: return vs # The slice does not intersect the region
     # Sort in clockwise order
     c= np.mean(vs,axis=0)
 
@@ -32,28 +32,30 @@ def slice_region(A,b,ids,vals=None,tol=1e-10):
     if vals is None: 
         vals = np.zeros(len(ids)) # default slice at 0
     Aslice,bslice = np.zeros((0,len(keep_ids))), np.zeros(0)
-    zs = len(ids)
     for i in range(m):
         bi = b[i]-A[i,ids]@vals;
-        print(bi)
-        if not np.allclose(bi,zs,atol=tol):# Remove zero rows
+        if not np.allclose(A[i,keep_ids],0,atol=tol):# Remove zero rows
             Aslice = np.vstack((Aslice,A[i,keep_ids]))
             bslice = np.append(bslice,bi)
         elif (bi < -tol):# infeasible
-            return np.zeros((n-len(ids),0)),zeros(0) 
+            return np.zeros((0,len(keep_ids))), np.zeros(0)
     return Aslice, bslice
 
-def plot(CRs, out_id = None, fix_ids=None, fix_vals=None, plotly=False):
+def plot(CRs, out_id = None, fix_ids=None, fix_vals=None, free_ids=None):
     if not plotly_available:
-        warnings.warn("plotly not installed: plot_regions and plot_solution will not work")
-        return 
+        raise ImportError("plotly is required for plotting (pip install pdaqp[plot])")
     N = len(CRs) 
     if N == 0:
         print("No regions to plot")
         return
     nth= np.shape(CRs[0].Ath)[1]
-    if fix_ids is None: fix_ids = range(2,nth) 
+    # The regions are given in theta[param_ids]
+    param_ids = list(range(nth)) if free_ids is None else [int(i) for i in free_ids]
+    if fix_ids is None: fix_ids = param_ids[2:]
     if fix_vals is None: fix_vals = np.zeros(len(fix_ids))
+    vals = dict(zip([int(i) for i in fix_ids],fix_vals))
+    fix_ids = [k for k,i in enumerate(param_ids) if i in vals]
+    fix_vals = np.array([vals[param_ids[k]] for k in fix_ids])
     free_ids= list(set(range(nth))-set(fix_ids))
     nfree = nth-len(fix_ids)
     if not nfree ==2: 
@@ -65,18 +67,20 @@ def plot(CRs, out_id = None, fix_ids=None, fix_vals=None, plotly=False):
     fig = go.Figure()
     if out_id is None: # Normal region plot
         for i,vs in enumerate(CRsV):
+            if len(vs) == 0: continue
             xs = [v[0] for v in vs]
             ys = [v[1] for v in vs]
             fig.add_trace(go.Scatter(x=xs,y=ys, mode='lines',fill='toself', 
                                      name=f'<b>Region {i}</b><br>Active set: '+str(CRs[i].AS), 
                                      hoverinfo='text'))
         fig.update_layout(showlegend=False,
-                          xaxis_title=r'$\huge\theta_{'+str(free_ids[0])+'}$',
-                          yaxis_title=r'$\huge\theta_{'+str(free_ids[1])+'}$',
+                          xaxis_title=r'$\huge\theta_{'+str(param_ids[free_ids[0]])+'}$',
+                          yaxis_title=r'$\huge\theta_{'+str(param_ids[free_ids[1]])+'}$',
                           font=dict(size=28),
                           )
     else: # Plot the feedback
         for i,vs in enumerate(CRsV):
+            if len(vs) == 0: continue
             xs = [v[0] for v in vs]
             ys = [v[1] for v in vs]
             c = CRs[i].z[out_id,fix_ids]@fix_vals + CRs[i].z[out_id,-1]
@@ -87,10 +91,10 @@ def plot(CRs, out_id = None, fix_ids=None, fix_vals=None, plotly=False):
         #fig.update_layout(zaxis_title=r'$x_{'+str(out_id)+'}$')
         fig.update_layout(showlegend=False,
                           scene=dict(
-                              xaxis=dict(title='Parameter '+str(free_ids[0])),
-                              yaxis=dict(title='Parameter '+str(free_ids[1])),
+                              xaxis=dict(title='Parameter '+str(param_ids[free_ids[0]])),
+                              yaxis=dict(title='Parameter '+str(param_ids[free_ids[1]])),
                               zaxis=dict(title='Minimizer '+str(out_id)),
                               )
                           )
 
-    fig.show()
+    return fig

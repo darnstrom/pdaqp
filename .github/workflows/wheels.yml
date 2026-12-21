@@ -1,0 +1,88 @@
+name: Python wheels
+
+# Builds and tests the wheels and the source distribution. To release a new version:
+#  1. set the version in pyproject.toml (a version can only be uploaded once),
+#  2. run this workflow from main, with publish = testpypi to try the release, or publish = pypi.
+# Nothing is uploaded with publish = none, or for pull requests.
+#
+# The upload uses trusted publishing instead of a token. This has to be set up once at
+# https://pypi.org/manage/project/pdaqp/settings/publishing/ (and similarly at test.pypi.org) with
+#   owner: darnstrom, repository: pdaqp, workflow: wheels.yml, environment: pypi (testpypi at test.pypi.org)
+on:
+  workflow_dispatch:
+    inputs:
+      publish:
+        description: "Where to upload the package"
+        type: choice
+        options: [none, testpypi, pypi]
+        default: none
+  pull_request:
+    paths: ['.github/workflows/wheels.yml', 'pyproject.toml', 'CMakeLists.txt']
+
+permissions:
+  contents: read
+
+jobs:
+  check:
+    runs-on: ubuntu-latest
+    steps:
+      - uses: actions/checkout@v4
+      - name: Check that the version can be released
+        if: inputs.publish == 'pypi'
+        run: |
+          version=$(python3 -c "import tomllib; print(tomllib.load(open('pyproject.toml','rb'))['project']['version'])")
+          echo "Version: $version"
+          if [ "$GITHUB_REF" != refs/heads/main ]; then echo "::error::Releases have to be made from main"; exit 1; fi
+          if [[ "$version" == *dev* ]]; then echo "::error::$version is a development version"; exit 1; fi
+          status=$(curl -s -o /dev/null -w '%{http_code}' "https://pypi.org/pypi/pdaqp/$version/json")
+          if [ "$status" != 404 ]; then echo "::error::$version might already be on PyPI (status $status)"; exit 1; fi
+  wheels:
+    needs: check
+    runs-on: ${{ matrix.os }}
+    strategy:
+      fail-fast: false
+      matrix:
+        os: [ubuntu-latest, ubuntu-24.04-arm, macos-latest, windows-latest]
+    steps:
+      - uses: actions/checkout@v4
+      - uses: pypa/cibuildwheel@v2.23.3
+        env:
+          CIBW_BUILD: "cp312-*" # (the wheels do not depend on the version of Python)
+          CIBW_ARCHS_MACOS: "x86_64 arm64"
+          CIBW_ARCHS_WINDOWS: "AMD64"
+          CIBW_ARCHS_LINUX: "native"
+          MACOSX_DEPLOYMENT_TARGET: "10.15"
+          CIBW_ENVIRONMENT: PIP_ONLY_BINARY=numpy # (the latest version does not have wheels for manylinux2014)
+          CIBW_TEST_REQUIRES: pytest
+          CIBW_TEST_COMMAND: pytest {project}/interfaces/python/test
+      - uses: actions/upload-artifact@v4
+        with:
+          name: wheels-${{ matrix.os }}
+          path: wheelhouse/*.whl
+  sdist:
+    needs: check
+    runs-on: ubuntu-latest
+    steps:
+      - uses: actions/checkout@v4
+      - run: pipx run build # (also builds a wheel from the source distribution, to test it)
+      - run: pipx run twine check --strict dist/*
+      - uses: actions/upload-artifact@v4
+        with:
+          name: sdist
+          path: dist/*.tar.gz
+  publish:
+    needs: [wheels, sdist]
+    if: github.event_name == 'workflow_dispatch' && inputs.publish != 'none'
+    runs-on: ubuntu-latest
+    environment: ${{ inputs.publish }}
+    permissions:
+      id-token: write # (required for trusted publishing)
+    steps:
+      - uses: actions/download-artifact@v4
+        with:
+          path: dist
+          merge-multiple: true
+      - run: ls -l dist
+      - uses: pypa/gh-action-pypi-publish@release/v1
+        with:
+          repository-url: ${{ inputs.publish == 'testpypi' && 'https://test.pypi.org/legacy/' || 'https://upload.pypi.org/legacy/' }}

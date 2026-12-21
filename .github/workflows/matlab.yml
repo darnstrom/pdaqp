@@ -1,0 +1,84 @@
+name: MATLAB
+
+# Builds the archives for install_pdaqp, and tests these. For tags, a release with the archives is also created
+on:
+  workflow_dispatch:
+  pull_request:
+    branches:
+      - main
+  push:
+    branches:
+      - main
+    tags: ['v*']
+
+jobs:
+  build:
+    name: ${{ matrix.arch }}
+    runs-on: ${{ matrix.os }}
+    strategy:
+      fail-fast: false
+      matrix:
+        include:
+          - {os: ubuntu-22.04, arch: glnxa64}
+          - {os: windows-2022, arch: win64}
+          - {os: macos-15, arch: maca64}
+          - {os: macos-15-intel, arch: maci64}
+    env:
+      MACOSX_DEPLOYMENT_TARGET: "12.0"
+    steps:
+      - uses: actions/checkout@v4
+      - uses: matlab-actions/setup-matlab@v2
+        with:
+          release: R2023b # (MEX files do not necessarily work in older versions than they were built with)
+      - name: Build
+        uses: matlab-actions/run-command@v2
+        with:
+          command: cd interfaces/matlab, make_pdaqp('package')
+      - name: Prepare a folder with only the installer
+        shell: bash
+        run: |
+          mkdir install-test
+          cp interfaces/matlab/install_pdaqp.m interfaces/matlab/pdaqp-matlab-${{ matrix.arch }}.tar.gz install-test
+      - name: Install and test the archive
+        uses: matlab-actions/run-command@v2
+        with:
+          command: >-
+            cd install-test, install_pdaqp('pdaqp-matlab-${{ matrix.arch }}.tar.gz');
+            assert(startsWith(which('pdaqpmex'),fullfile(pwd,'pdaqp-matlab'))); runtest_pdaqp
+      - uses: actions/upload-artifact@v4
+        with:
+          name: matlab-${{ matrix.arch }}
+          path: interfaces/matlab/pdaqp-matlab-*.tar.gz
+          if-no-files-found: error
+      - name: Run the example, and save the plots
+        if: matrix.arch == 'glnxa64'
+        uses: matlab-actions/run-command@v2
+        with:
+          command: >-
+            cd install-test, addpath('pdaqp-matlab'), example_pdaqp;
+            exportgraphics(figure(1),'regions.png'); exportgraphics(figure(2),'solution.png')
+      - uses: actions/upload-artifact@v4
+        if: matrix.arch == 'glnxa64'
+        with:
+          name: plots
+          path: install-test/*.png
+          if-no-files-found: error
+
+  release:
+    if: github.event_name == 'push' && startsWith(github.ref, 'refs/tags/v')
+    needs: build
+    runs-on: ubuntu-latest
+    permissions:
+      contents: write
+    steps:
+      - uses: actions/download-artifact@v4
+        with:
+          pattern: matlab-*
+          merge-multiple: true
+      - name: Create release
+        env:
+          GH_TOKEN: ${{ github.token }}
+          TAG: ${{ github.ref_name }}
+        run: | # Pre-releases (e.g., v1.0.0.dev0 or v1.0.0rc1) are not used by install_pdaqp
+          if [[ "$TAG" =~ ^v[0-9.]+$ ]]; then flags=""; else flags="--prerelease"; fi
+          gh release create "$TAG" pdaqp-matlab-*.tar.gz -R "$GITHUB_REPOSITORY" --verify-tag --generate-notes $flags
