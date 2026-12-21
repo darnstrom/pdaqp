@@ -1,0 +1,44 @@
+function make_pdaqp(varargin)
+% Build the MATLAB/Octave interface. Requires CMake and a C++17 compiler (see "mex -setup C++").
+%
+%    make_pdaqp
+%    make_pdaqp('-DDAQP_SOURCE_DIR=path/to/daqp'), if DAQP should not be downloaded. (All arguments are given to CMake)
+
+is_octave = exist('OCTAVE_VERSION','builtin') ~= 0;
+matlab_dir = fileparts(mfilename('fullpath'));
+root_dir = fileparts(fileparts(matlab_dir));
+build_dir = fullfile(root_dir,'build-matlab');
+
+% The library is linked statically
+configure = sprintf('cmake -S "%s" -B "%s" -DBUILD_SHARED_LIBS=OFF -DCMAKE_BUILD_TYPE=Release',root_dir,build_dir);
+for i = 1:numel(varargin), configure = sprintf('%s "%s"',configure,varargin{i}); end
+run_command(configure);
+run_command(sprintf('cmake --build "%s" --config Release --parallel 4 --target pdaqp',build_dir));
+
+libs = {};
+for name = {'pdaqp','pdaqp_daqp'}
+    candidates = {fullfile(build_dir,['lib' name{1} '.a']),fullfile(build_dir,'Release',[name{1} '.lib'])};
+    found = cellfun(@(f) exist(f,'file') == 2,candidates);
+    if(any(found)), libs{end+1} = candidates{find(found,1)}; end %#ok<AGROW>
+end
+
+args = [{['-I' fullfile(root_dir,'include')],fullfile(matlab_dir,'pdaqpmex.cpp')},libs];
+start_dir = cd(matlab_dir);
+restore = onCleanup(@() cd(start_dir));
+if(is_octave)
+    mex(args{:});
+elseif(ispc)
+    mex('-O','-R2017b',args{:});
+elseif(ismac)
+    mex('-O','-R2017b',args{:});
+else % (MATLAB has its own version of libstdc++, which can be too old)
+    mex('-O','-R2017b','LDFLAGS=$LDFLAGS -static-libstdc++ -pthread',args{:});
+end
+addpath(matlab_dir);
+fprintf('The interface has been built. The folder %s has been added to the path (use savepath to keep it there)\n',matlab_dir);
+end
+
+function run_command(command)
+[status,output] = system(command);
+if(status ~= 0), error('pdaqp:build','%s failed:\n%s',command,output); end
+end

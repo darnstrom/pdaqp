@@ -109,3 +109,7 @@ benchmark/
 .python-version
 
 *codegen/
+
+# CMake and MEX
+build-matlab/
+*.mex*

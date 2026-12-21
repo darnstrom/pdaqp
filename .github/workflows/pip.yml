@@ -23,4 +23,4 @@ jobs:
           pip install numpy pytest
           pip install pdaqp 
       - name: Run unit tests
-        run: python -m pytest test/basic.py
+        run: python -m pytest interfaces/python/test

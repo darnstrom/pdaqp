@@ -1,7 +1,6 @@
 import numpy as np
 from math import atan2
 
-import warnings
 try:
     import plotly.graph_objects as go
     plotly_available = True
@@ -20,6 +19,7 @@ def vrep_2d(A,b,tol = 1e-10):
                 continue 
             if np.max(A@v-b) < tol:
                 vs.append(v.flatten())
+    if len(vs) == 0: return vs # The slice does not intersect the region
     # Sort in clockwise order
     c= np.mean(vs,axis=0)
 
@@ -32,21 +32,18 @@ def slice_region(A,b,ids,vals=None,tol=1e-10):
     if vals is None: 
         vals = np.zeros(len(ids)) # default slice at 0
     Aslice,bslice = np.zeros((0,len(keep_ids))), np.zeros(0)
-    zs = len(ids)
     for i in range(m):
         bi = b[i]-A[i,ids]@vals;
-        print(bi)
-        if not np.allclose(bi,zs,atol=tol):# Remove zero rows
+        if not np.allclose(A[i,keep_ids],0,atol=tol):# Remove zero rows
             Aslice = np.vstack((Aslice,A[i,keep_ids]))
             bslice = np.append(bslice,bi)
         elif (bi < -tol):# infeasible
-            return np.zeros((n-len(ids),0)),zeros(0) 
+            return np.zeros((0,len(keep_ids))), np.zeros(0)
     return Aslice, bslice
 
-def plot(CRs, out_id = None, fix_ids=None, fix_vals=None, plotly=False):
+def plot(CRs, out_id = None, fix_ids=None, fix_vals=None):
     if not plotly_available:
-        warnings.warn("plotly not installed: plot_regions and plot_solution will not work")
-        return 
+        raise ImportError("plotly is required for plotting (pip install pdaqp[plot])")
     N = len(CRs) 
     if N == 0:
         print("No regions to plot")
@@ -65,6 +62,7 @@ def plot(CRs, out_id = None, fix_ids=None, fix_vals=None, plotly=False):
     fig = go.Figure()
     if out_id is None: # Normal region plot
         for i,vs in enumerate(CRsV):
+            if len(vs) == 0: continue
             xs = [v[0] for v in vs]
             ys = [v[1] for v in vs]
             fig.add_trace(go.Scatter(x=xs,y=ys, mode='lines',fill='toself', 
@@ -77,6 +75,7 @@ def plot(CRs, out_id = None, fix_ids=None, fix_vals=None, plotly=False):
                           )
     else: # Plot the feedback
         for i,vs in enumerate(CRsV):
+            if len(vs) == 0: continue
             xs = [v[0] for v in vs]
             ys = [v[1] for v in vs]
             c = CRs[i].z[out_id,fix_ids]@fix_vals + CRs[i].z[out_id,-1]
@@ -93,4 +92,4 @@ def plot(CRs, out_id = None, fix_ids=None, fix_vals=None, plotly=False):
                               )
                           )
 
-    fig.show()
+    return fig
