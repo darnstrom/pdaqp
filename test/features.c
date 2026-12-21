@@ -49,8 +49,8 @@ static int solve_and_check(const pdaqp_problem *p, double width, const char *nam
     pdaqp_get_info(sol,&info);
     for(i=0; i<1000; i++){
         th[0] = width*(2.0*rand()/RAND_MAX-1); th[1] = width*(2.0*rand()/RAND_MAX-1);
-        pdaqp_evaluate(tree,th,z);
-        pdaqp_evaluate_dual(tree,th,lam);
+        pdaqp_evaluate_tree(tree,th,z);
+        pdaqp_evaluate_tree_dual(tree,th,lam);
         r = dmax(r,kkt(p,th,z,lam));
     }
     printf("%s: %lld regions, KKT residual %.1e\n",name,info.n_regions,r);
@@ -134,7 +134,7 @@ int main(int argc, char **argv){
             CHECK(pdaqp_create_tree(&td,&tree) == PDAQP_SOLVED);
             free(fbs);
             th[0] = 0.1; th[1] = 0.05;
-            pdaqp_evaluate(tree,th,&z1); pdaqp_evaluate(tree2,th,&z2);
+            pdaqp_evaluate_tree(tree,th,&z1); pdaqp_evaluate_tree(tree2,th,&z2);
             CHECK(fabs(z1-z2-0.1) < 1e-9);
             pdaqp_free_tree(tree2); pdaqp_free_solution(sol2);
         }

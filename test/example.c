@@ -63,7 +63,7 @@ int main(void){
                 for(int j = 0; j < cr.nc && in; j++) in = cr.A[2*j]*x[0]+cr.A[2*j+1]*x[1] <= cr.b[j];
                 if(!in) continue;
                 double z;
-                pdaqp_evaluate(tree, th, &z);
+                pdaqp_evaluate_tree(tree, th, &z);
                 err = fmax(err, fabs(z-(cr.Z[0]*x[0]+cr.Z[1]*x[1]+cr.Z[2])));
                 inside++;
                 break;

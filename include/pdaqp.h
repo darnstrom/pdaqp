@@ -10,8 +10,8 @@
  * All matrices are stored by columns (as in Julia, MATLAB, and Fortran-ordered numpy arrays), and all
  * indices start from zero. Pointers returned by the getters are owned by the solution/tree.
  */
-#ifndef PDAQP_H
-#define PDAQP_H
+#ifndef PDAQP_LIBRARY_H
+#define PDAQP_LIBRARY_H
 
 #ifdef __cplusplus
 extern "C" {
@@ -209,8 +209,8 @@ PDAQP_API pdaqp_status pdaqp_build_tree(const pdaqp_solution *sol, const pdaqp_t
  * not used, hp_laws and hp_amps can be NULL, and laws that do not correspond to the halfplanes are ignored) */
 PDAQP_API pdaqp_status pdaqp_create_tree(const pdaqp_tree_data *data, pdaqp_tree **tree);
 PDAQP_API void pdaqp_get_tree(const pdaqp_tree *tree, pdaqp_tree_data *data);
-PDAQP_API void pdaqp_evaluate(const pdaqp_tree *tree, const double *th, double *z);
-PDAQP_API void pdaqp_evaluate_dual(const pdaqp_tree *tree, const double *th, double *lam);
+PDAQP_API void pdaqp_evaluate_tree(const pdaqp_tree *tree, const double *th, double *z);
+PDAQP_API void pdaqp_evaluate_tree_dual(const pdaqp_tree *tree, const double *th, double *lam);
 /* The largest error of the tree over all regions, except for sets with a radius (in normalized parameters) below eps
  * (recommended: 1e-8). th (nth, or NULL) is set to the parameter with the largest error, and
  * center (nth, or NULL) to the center of the largest ball in the intersection of the leaf and the region */

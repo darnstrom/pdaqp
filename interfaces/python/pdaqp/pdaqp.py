@@ -142,13 +142,13 @@ class BinarySearchTree:
 
     def evaluate(self, parameter):
         """ The solution for a given parameter """
-        return self._evaluate(lib.pdaqp_evaluate, parameter, self._n_out)
+        return self._evaluate(lib.pdaqp_evaluate_tree, parameter, self._n_out)
 
     def evaluate_dual(self, parameter):
         """ The dual variables for a given parameter (requires that the tree was built with dual=True) """
         if self._n_dual == 0:
             raise ValueError('The tree does not contain the dual variables')
-        return self._evaluate(lib.pdaqp_evaluate_dual, parameter, self._n_dual)
+        return self._evaluate(lib.pdaqp_evaluate_tree_dual, parameter, self._n_dual)
 
     def certify(self, tol=1e-6, eps=1e-8, num_threads=0):
         """ Compute the largest difference between the tree and the explicit solution.

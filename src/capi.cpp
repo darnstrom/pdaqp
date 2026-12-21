@@ -201,7 +201,7 @@ struct Parameter {
 };
 
 extern "C" {
-void pdaqp_evaluate(const pdaqp_tree *t, const double *th, double *z) {
+void pdaqp_evaluate_tree(const pdaqp_tree *t, const double *th, double *z) {
     const Parameter p(t, th);
     const int id = p.feedback();
     for (int k = 0; k < t->n_out; k++) {
@@ -211,7 +211,7 @@ void pdaqp_evaluate(const pdaqp_tree *t, const double *th, double *z) {
         if (p.mirrored) z[k] = 2 * t->out_center[k] - z[k];
     }
 }
-void pdaqp_evaluate_dual(const pdaqp_tree *t, const double *th, double *lam) {
+void pdaqp_evaluate_tree_dual(const pdaqp_tree *t, const double *th, double *lam) {
     if (t->n_dual == 0) return;
     const Parameter p(t, th);
     const int id = p.feedback();

@@ -197,7 +197,7 @@ static mxArray *evaluate(const pdaqp_tree *tree, const mxArray *th, bool dual) {
     const size_t n = dual ? d.n_dual : d.n_out, N = mxGetN(th);
     mxArray *a = mxCreateDoubleMatrix(n, N, mxREAL);
     for (size_t i = 0; i < N; i++)
-        (dual ? pdaqp_evaluate_dual : pdaqp_evaluate)(tree, mxGetPr(th) + i * d.nth, mxGetPr(a) + i * n);
+        (dual ? pdaqp_evaluate_tree_dual : pdaqp_evaluate_tree)(tree, mxGetPr(th) + i * d.nth, mxGetPr(a) + i * n);
     return a;
 }
 

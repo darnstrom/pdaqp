@@ -2,11 +2,12 @@
 import ctypes
 import shutil
 import subprocess
+from pathlib import Path
 
 import numpy as np
 import pytest
 
-from pdaqp import MPQP
+from pdaqp import MPQP, _lib
 
 rng_seeds = range(6)
 
@@ -149,6 +150,19 @@ def test_derivative_from_offset(tmp_path, options):
         assert np.allclose(derivative, numerical, atol=1e-6)
         n_tested += 1
     assert n_tested > 150
+
+
+@pytest.mark.skipif(shutil.which("cc") is None, reason="no C compiler")
+def test_generated_code_can_be_used_with_the_library(tmp_path):
+    p = MPQP(**simple_problem())
+    p.solve({'store_dual': True})
+    p.codegen(dir=str(tmp_path), dual=True)
+    header = Path(__file__).resolve().parents[3] / 'include' / 'pdaqp.h'
+    (tmp_path / 'both.c').write_text(f'''#include "{header.as_posix()}"
+#include "{(tmp_path / 'pdaqp.h').as_posix()}"
+void *f[] = {{(void*)pdaqp_evaluate, (void*)pdaqp_evaluate_tree, (void*)pdaqp_feedbacks}};''')
+    subprocess.run(['cc', '-fsyntax-only', str(tmp_path / 'both.c')], check=True)
+    assert not hasattr(_lib.lib, 'pdaqp_evaluate') and hasattr(_lib.lib, 'pdaqp_evaluate_tree')
 
 
 def test_settings_and_errors():
