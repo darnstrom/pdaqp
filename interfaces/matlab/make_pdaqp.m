@@ -37,8 +37,10 @@ elseif(ismac)
     mex('-O','-R2017b',args{:});
 else % MATLAB has its own version of libstdc++, which can be too old => link it statically
      % (LINKLIBS is replaced since it by default contains -lstdc++, which overrides -static-libstdc++)
+     % (LINKLIBS also contains the libraries that are given as arguments, so these are included here instead)
     mex('-O','-R2017b','LDFLAGS=$LDFLAGS -static-libstdc++ -static-libgcc -pthread',...
-        ['LINKLIBS=-L"' fullfile(matlabroot,'bin','glnxa64') '" -lmx -lmex -lmat -lm'],args{:});
+        ['LINKLIBS=' sprintf('"%s" ',libs{:}) '-L"' fullfile(matlabroot,'bin','glnxa64') '" -lmx -lmex -lmat -lm'],...
+        args{1:2});
 end
 addpath(matlab_dir);
 fprintf('The interface has been built. The folder %s has been added to the path (use savepath to keep it there)\n',matlab_dir);
