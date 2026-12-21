@@ -515,7 +515,7 @@ struct Builder {
         A.v.insert(A.v.end(), cr.A.v.begin(), cr.A.v.end());
         A.c += cr.A.c;
         b.insert(b.end(), cr.b.begin(), cr.b.end());
-        return solve_lp(c, A, b, x) != DAQP_EXIT_OPTIMAL || dot(c.data(), x.data(), nth) >= t;
+        return solve_lp(c, A, b, x) == DAQP_EXIT_OPTIMAL && dot(c.data(), x.data(), nth) >= t; // (false if inconclusive)
     }
 
     // Feedback that gives the solution in all regions in a cell, or -1 if there is none. For each output, it should
