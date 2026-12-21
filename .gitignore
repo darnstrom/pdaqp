@@ -113,3 +113,4 @@ benchmark/
 # CMake and MEX
 build-matlab/
 *.mex*
+pdaqp-matlab*

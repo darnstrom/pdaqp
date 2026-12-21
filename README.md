@@ -30,7 +30,14 @@ pip install pdaqp
 Use `pip install pdaqp[plot]` to also install what is needed for plotting. To install from a checkout of this repository, run `pip install .` (requires a C++17 compiler).
 
 ### MATLAB/Octave
-Run the following in the folder `interfaces/matlab` (requires CMake and a C++17 compiler)
+In MATLAB, run
+```matlab
+websave('install_pdaqp.m','https://raw.githubusercontent.com/darnstrom/pdaqp/main/interfaces/matlab/install_pdaqp.m');
+install_pdaqp
+```
+which downloads the interface to the folder `pdaqp-matlab`, and adds it to the path.
+
+To instead build the interface (which is required for Octave), run the following in the folder `interfaces/matlab`. This requires CMake and a C++17 compiler.
 ```matlab
 make_pdaqp
 runtest_pdaqp
