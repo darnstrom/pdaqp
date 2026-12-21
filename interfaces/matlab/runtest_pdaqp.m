@@ -7,6 +7,7 @@ A = [1 0; -1 0; 0 1; 0 -1]; b = 2*ones(4,1); B = zeros(4,2);
 p = pdaqp(H,f,F,A,b,B,-1.5*ones(2,1),1.5*ones(2,1));
 info = p.solve();
 assert(strcmp(info.status,'Solved') && info.nCR == 9 && numel(p.CRs) == 9);
+example = p;
 
 if(~exist('OCTAVE_VERSION','builtin')) % Plots (Octave might not have any graphics toolkit)
     fig = figure('visible','off');
@@ -60,21 +61,21 @@ assert(all(arrayfun(@(r) isempty(r.AS) || max(r.AS) <= 6,p.CRs)));
 
 % Generated code
 dir = tempname();
-assert(p.codegen('dir',dir,'fname','law','float_type','double'));
+assert(example.codegen('dir',dir,'fname','law','float_type','double'));
 assert(exist(fullfile(dir,'law.c'),'file') == 2 && exist(fullfile(dir,'law.h'),'file') == 2);
-assert(~p.codegen('dir',dir,'max_reals',1));
+assert(~example.codegen('dir',dir,'max_reals',1));
 if(exist('OCTAVE_VERSION','builtin')), confirm_recursive_rmdir(false,'local'); end
 rmdir(dir,'s');
 
 % Errors
-assert(fails(@() p.solve(struct('not_a_setting',1))));
+assert(fails(@() example.solve(struct('not_a_setting',1))));
 assert(fails(@() pdaqp(H,f,F,A,b,B(1:2,:),lb,ub)));
 assert(fails(@() pdaqp(H,f,F,A,b,B,lb,ub,'eq_inds',9)));
-assert(fails(@() p.build_tree('dual',true)));
-info = p.solve(struct('region_limit',1)); assert(strcmp(info.status,'RegionLimitReached'));
+assert(fails(@() example.build_tree('dual',true)));
+info = example.solve(struct('region_limit',1)); assert(strcmp(info.status,'RegionLimitReached'));
 
 % The memory is freed
-clear p tree clipped CR
+clear p example tree clipped CR
 if(mislocked('pdaqpmex')), warning('pdaqp:test','Some solutions or trees have not been freed'); end
 fprintf('All tests passed\n');
 end
