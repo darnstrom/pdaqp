@@ -120,6 +120,37 @@ def test_codegen(tmp_path, options):
     assert p.codegen(dir=str(tmp_path / 'small'), max_reals=1) == -1
 
 
+@pytest.mark.skipif(shutil.which("cc") is None, reason="no C compiler")
+@pytest.mark.parametrize("options", [{'compress': False}, {'compress': True}, {'symmetry': True}])
+def test_derivative_from_offset(tmp_path, options):
+    q = dict(simple_problem(), bl=-np.ones(2)) # (symmetric)
+    q['B'] = np.zeros((2, 2))
+    p = MPQP(**q)
+    p.solve()
+    p.codegen(dir=str(tmp_path), fname='law', float_type='double', store_offset=True, **options)
+    assert ('is_mirrored' in (tmp_path / 'law.c').read_text()) == options.get('symmetry', False)
+    subprocess.run(['cc', '-shared', '-fPIC', '-o', str(tmp_path / 'law.so'), str(tmp_path / 'law.c'), '-lm'], check=True)
+    lib, P = ctypes.CDLL(str(tmp_path / 'law.so')), ctypes.POINTER(ctypes.c_double)
+    offset = ctypes.c_int.in_dll(lib, 'law_feedback_offset')
+    feedbacks = ctypes.cast(ctypes.addressof(ctypes.c_double.in_dll(lib, 'law_feedbacks')), P)
+
+    def evaluate(th):
+        x = np.zeros(2)
+        lib.law_evaluate(th.ctypes.data_as(P), x.ctypes.data_as(P))
+        return x
+
+    n_tested, step = 0, 1e-5
+    for th in np.random.default_rng(3).uniform(-3, 3, (200, 2)):
+        if find_region(p, th, tol=-1e-3) is None:
+            continue # (close to a boundary)
+        evaluate(th)
+        derivative = np.array([[feedbacks[offset.value + 3 * i + j] for j in range(2)] for i in range(2)])
+        numerical = np.array([(evaluate(th + step * e) - evaluate(th - step * e)) / (2 * step) for e in np.eye(2)]).T
+        assert np.allclose(derivative, numerical, atol=1e-6)
+        n_tested += 1
+    assert n_tested > 150
+
+
 def test_settings_and_errors():
     q = random_mpqp(0)
     p = MPQP(**q)

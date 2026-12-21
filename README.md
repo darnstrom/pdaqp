@@ -114,5 +114,6 @@ Version 1.0 is a rewrite in C++, which means that Julia no longer is needed. The
 * `MPQP.solution` and `BinarySearchTree` do not contain Julia objects (`jl_bst` has been removed).
 * `solution_info.status` is a string.
 * Subtrees are shared in binary search trees, so a node can have several parents. The argument `bfs` has been removed.
+* The layout of the arrays in the generated code has changed. To find the feedback that was used last (for example, to compute derivatives), use the option `store_offset` in `codegen`.
 * Solver settings that do not exist give an error.
 * `bounds_table` counts from 0. (It previously counted from 1, so old tables have to be decreased by 1.)

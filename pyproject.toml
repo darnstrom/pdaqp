@@ -1,6 +1,6 @@
 [project]
 name = "pdaqp"
-version = "1.0.0.dev0"
+version = "1.0.0rc1"
 description = "A multi-parametric quadratic programming solver"
 readme = "README.md"
 license = { file = "LICENSE" }
