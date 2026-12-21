@@ -35,7 +35,8 @@ classdef pdaqp_tree < handle
 
         function c = certify(obj,tol,eps,num_threads)
         % The largest difference between the tree and the explicit solution. c.certified is true if this is below tol. Sets
-        % that do not contain a ball with radius eps (for parameters that are scaled to [-1,1]) are ignored
+        % that do not contain a ball with radius eps (for parameters that are scaled to [-1,1]) are ignored.
+        % If the tree uses clipping, the explicit solution is also clipped to the limits
             if(nargin < 2), tol = 1e-6; end
             if(nargin < 3), eps = 1e-8; end
             if(nargin < 4), num_threads = 0; end

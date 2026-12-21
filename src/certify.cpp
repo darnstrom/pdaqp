@@ -87,17 +87,38 @@ struct Certifier {
         }
     }
 
-    // min c'th over the intersection of the cell and region r (infinite if this is empty)
-    double minimize(const Vec &c, const Mat &A, const Vec &b, int r, Vec &th) const {
-        Mat Ar = A;
-        Vec br = b;
-        Ar.v.insert(Ar.v.end(), CRs[r].A.v.begin(), CRs[r].A.v.end());
-        Ar.c += CRs[r].A.c;
-        br.insert(br.end(), CRs[r].b.begin(), CRs[r].b.end());
-        if (solve_lp(c, Ar, br, th) != DAQP_EXIT_OPTIMAL) return INFINITY;
-        return dot(c.data(), th.data(), nth);
+    // Lower bound on c'th over the intersection of the cell and region r (infinite if this is empty). th is the point where
+    // it is attained, and is empty if no such point was found.
+    double minimize(FeasWorkspace &ws, const Vec &c, const Node &node, int r, Vec &th) const {
+        const Region &cr = CRs[r];
+        Mat A = node.A;
+        Vec b = node.b;
+        A.v.insert(A.v.end(), cr.A.v.begin(), cr.A.v.end());
+        A.c += cr.A.c;
+        b.insert(b.end(), cr.b.begin(), cr.b.end());
+        if (solve_lp(c, A, b, th) == DAQP_EXIT_OPTIMAL) return dot(c.data(), th.data(), nth);
+        // The set is empty, or the LP failed numerically => bisection, where lo is only raised if {th : c'th <= t} is proven
+        // to not intersect the set
+        th.clear();
+        std::copy(A.v.begin(), A.v.end(), ws.A.col(0));
+        std::copy(b.begin(), b.end(), ws.b.begin());
+        if (!ws.is_nonempty(A.c)) return INFINITY;
+        const double nc = norm2(c.data(), nth);
+        double hi = 0;
+        for (int l = 0; l < nth; l++) { ws.A(l, A.c) = c[l] / nc; hi += std::fabs(c[l]) / nc; } // (|th_l| <= 1)
+        for (double lo = -hi;;) {
+            const double t = 0.5 * (lo + hi);
+            if (hi - lo < 1e-10) return nc * lo;
+            ws.b[A.c] = t;
+            if (!ws.is_nonempty(A.c + 1)) { lo = t; continue; }
+            hi = t;
+            const double *p = ws.point();
+            bool inside = true;
+            for (int i = 0; i < A.c && inside; i++) inside = dot(A.col(i), p, nth) <= b[i] + 1e-8; // (false if NaN)
+            if (inside) th.assign(p, p + nth);
+        }
     }
-    // Radius of the largest ball in the intersection of the cell and region r
+    // Radius of the largest ball in the intersection of the cell and region r (NaN if the LP failed)
     double radius(const Mat &A, const Vec &b, int r, Vec *center = nullptr) const {
         Mat Ar(nth + 1, 0);
         Vec br = b, col(nth + 1), obj(nth + 1, 0.0), x;
@@ -110,45 +131,45 @@ struct Certifier {
         br.push_back(1.0);
         const bool solved = solve_lp(obj, Ar, br, x) == DAQP_EXIT_OPTIMAL;
         if (center) center->assign(x.begin(), x.end());
-        return solved ? x[nth] : -INFINITY;
+        return solved ? x[nth] : NAN;
     }
 
     // Update the largest error with the errors in a leaf
-    void check_leaf(const Node &node, Result &res) const {
+    void check_leaf(const Node &node, FeasWorkspace &ws, Result &res) const {
         const int fid = node.id - N;
         res.n_leaves++;
         res.n_pairs += (long long)(node.regs.size()) * nz;
-        Vec c(nth), th, th2;
+        Vec c(nth), lo(nth + 1, 0.0), up(nth + 1, 0.0);
+        struct Max { double val; Vec th; };
         for (int r : node.regs)
             for (int k = 0; k < nz; k++) {
                 const double *f = fbs.col(fid * nz + k), *g = CRs[r].z.col(k);
-                double slope = 0, diff = 0, err = 0;
-                for (int l = 0; l < nth; l++) slope += std::fabs(g[l]);
-                // (the feedback in a small region can be inexact => deviations from the limits are included in the error)
-                const double dev_l = slope + std::fabs(lims(k, 0) - g[nth]), dev_u = slope + std::fabs(lims(k, 1) - g[nth]);
-                if (dev_u <= tol) { // saturated at the upper limit: does f'[th;1] reach the limit?
-                    for (int l = 0; l < nth; l++) c[l] = f[l];
-                    err = std::max(0.0, lims(k, 1) - (minimize(c, node.A, node.b, r, th) + f[nth])) + dev_u;
-                } else if (dev_l <= tol) {
-                    for (int l = 0; l < nth; l++) c[l] = -f[l];
-                    err = std::max(0.0, -minimize(c, node.A, node.b, r, th) + f[nth] - lims(k, 0)) + dev_l;
-                } else {
-                    for (int l = 0; l <= nth; l++) diff = std::max(diff, std::fabs(f[l] - g[l]));
-                    if (diff == 0) continue;
-                    for (int l = 0; l < nth; l++) c[l] = g[l] - f[l];
-                    const double emax = -minimize(c, node.A, node.b, r, th) + f[nth] - g[nth];
-                    for (double &x : c) x = -x;
-                    const double emin = minimize(c, node.A, node.b, r, th2) + f[nth] - g[nth];
-                    if (std::isinf(emax) || std::isinf(emin)) continue; // empty intersection
-                    err = std::max(std::max(emax, -emin), 0.0);
-                    if (-emin > emax) th = th2;
-                }
-                if (std::isinf(err) || err <= res.max_error) continue;
+                if (std::equal(f, f + nth + 1, g)) continue;
+                lo[nth] = lims(k, 0); up[nth] = lims(k, 1);
+                // Upper bound on (p-q)'[th;1] over the intersection of the cell and the region
+                auto maximize = [&](const double *p, const double *q) {
+                    if (std::isinf(p[nth] - q[nth])) return Max{p[nth] - q[nth], {}}; // (no limit)
+                    double slope = 0;
+                    for (int l = 0; l < nth; l++) { c[l] = q[l] - p[l]; slope += std::fabs(c[l]); }
+                    const double ub = slope + p[nth] - q[nth]; // (|th_l| <= 1)
+                    if (ub <= tol || slope < 1e-12) return Max{ub, {}};
+                    Max m;
+                    m.val = p[nth] - q[nth] - minimize(ws, c, node, r, m.th);
+                    return m;
+                };
+                auto min = [](Max a, Max b) { return b.val < a.val ? b : a; };
+                // With clipping, f and g are clipped to [lo,up] (the law of a small region can be inexact, and exceed the
+                // limits). Then f-g <= min(f-g, up-g) and g-f <= min(g-f, g-lo), if these are positive
+                Max e = maximize(f, g), below = maximize(g, f);
+                if (e.val > tol) e = min(e, maximize(up.data(), g));
+                if (below.val > tol) below = min(below, maximize(g, lo.data()));
+                if (below.val > e.val) e = below;
+                if (e.val <= res.max_error) continue;
                 // The intersection test can be inconclusive => make sure that errors are not from ignored slivers
-                if (err > tol && radius(node.A, node.b, r) < eps) continue;
-                res.max_error = err;
+                if (e.val > tol && radius(node.A, node.b, r) < eps) continue;
+                res.max_error = e.val;
                 res.leaf = fid; res.region = r; res.output = k;
-                res.th = th; res.A = node.A; res.b = node.b;
+                res.th = e.th; res.A = node.A; res.b = node.b;
             }
     }
 };
@@ -193,7 +214,7 @@ void certify_tree(const pdaqp_tree &tree, const pdaqp_solution &sol, double eps,
             while (!stack.empty()) {
                 Node node = std::move(stack.back());
                 stack.pop_back();
-                if (node.id >= c.N) c.check_leaf(node, results[i]);
+                if (node.id >= c.N) c.check_leaf(node, *wss[k], results[i]);
                 else c.split(std::move(node), *wss[k], stack);
             }
         }
@@ -210,9 +231,10 @@ void certify_tree(const pdaqp_tree &tree, const pdaqp_solution &sol, double eps,
     cert.leaf = worst->leaf; cert.output = worst->output; cert.region = worst->region % n;
     Vec x;
     cert.radius = c.radius(worst->A, worst->b, worst->region, &x);
+    const Vec &x_max = worst->th.empty() ? x : worst->th;
     const double s = worst->region >= n ? -1 : 1; // (mirrored region)
     for (int l = 0; l < c.nth; l++) {
-        if (th) th[l] = s * worst->th[l] / sol.scaling[l] + sol.center[l];
+        if (th) th[l] = s * x_max[l] / sol.scaling[l] + sol.center[l];
         if (center) center[l] = s * x[l] / sol.scaling[l] + sol.center[l];
     }
 }

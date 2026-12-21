@@ -189,7 +189,7 @@ typedef struct {
     long long n_leaves, n_pairs;
     int leaf, output;       /* Where the error is max_error (-1 if there are no errors) */
     long long region;
-    double radius;          /* Radius of the intersection of the leaf and the region (in normalized parameters) */
+    double radius;          /* Radius of the intersection of the leaf and the region (in normalized parameters, NaN if unknown) */
 } pdaqp_certificate;
 
 PDAQP_API int pdaqp_abi_version(void); /* PDAQP_ABI_VERSION for the library */
@@ -223,8 +223,9 @@ PDAQP_API void pdaqp_get_tree(const pdaqp_tree *tree, pdaqp_tree_data *data);
 PDAQP_API void pdaqp_evaluate_tree(const pdaqp_tree *tree, const double *th, double *z);
 PDAQP_API void pdaqp_evaluate_tree_dual(const pdaqp_tree *tree, const double *th, double *lam);
 /* The largest error of the tree over all regions, except for sets with a radius (in normalized parameters) below eps
- * (recommended: 1e-8). th (n_parameters, or NULL) is set to the parameter with the largest error, and
- * center (n_parameters, or NULL) to the center of the largest ball in the intersection of the leaf and the region */
+ * (recommended: 1e-8). If the tree uses clipping, the solution in the regions is also clipped. th (n_parameters, or NULL)
+ * is set to the parameter with the largest error, and center (n_parameters, or NULL) to the center of the largest ball in
+ * the intersection of the leaf and the region */
 PDAQP_API pdaqp_status pdaqp_certify_tree(const pdaqp_tree *tree, const pdaqp_solution *sol, double eps, double tol,
         int num_threads, pdaqp_certificate *cert, double *th, double *center);
 PDAQP_API void pdaqp_default_codegen_options(pdaqp_codegen_options *opts);

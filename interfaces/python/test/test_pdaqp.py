@@ -1,5 +1,6 @@
 """Tests that check the solution with the KKT conditions, and that trees and generated code agree with the solution."""
 import ctypes
+import json
 import shutil
 import subprocess
 from pathlib import Path
@@ -102,6 +103,17 @@ def test_tree(options):
             lam = np.zeros(len(q['b']))
             lam[cr.AS] = cr.lam @ np.append(th, 1)
             assert np.allclose(bst.evaluate_dual(th), lam, atol=1e-6)
+
+
+@pytest.mark.parametrize("name, out_inds", [("dcmotor", [0]), ("aircraft", [0, 1])])
+@pytest.mark.parametrize("clipping", [False, True])
+def test_ill_conditioned(name, out_inds, clipping):
+    # MPC problems from LinearMPC.jl with regions that are so thin that some LPs fail when building and certifying the tree
+    data = json.loads((Path(__file__).parent / 'data' / f'{name}.json').read_text())
+    p = MPQP(**{k: np.array(v) for k, v in data.items()}, out_inds=out_inds)
+    p.solve()
+    assert p.solution_info.status == 'Solved'
+    assert p.build_tree(clipping=clipping).certify().max_error < 1e-4
 
 
 @pytest.mark.skipif(shutil.which("cc") is None, reason="no C compiler")

@@ -161,6 +161,7 @@ class BinarySearchTree:
         """ Compute the largest difference between the tree and the explicit solution.
 
         Sets that do not contain a ball with radius eps (for parameters that are scaled to [-1,1]) are ignored.
+        If the tree uses clipping, the explicit solution is also clipped to the limits.
         """
         c, th = _lib.CertificateData(), np.zeros(self._n_parameters)
         _check(lib.pdaqp_certify_tree(self._handle, self._solution._handle, eps, tol, num_threads, ct.byref(c),
