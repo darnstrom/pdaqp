@@ -72,6 +72,8 @@ struct Problem {
     Mat HinvF;  // Unconstrained solution, (nth+1) x n_out. (Zero for QP)
     Mat d;      // (nth+1) x m
     Mat H, F;   // QP and VI: n x n, QP: (nth+1) x n
+    Mat G;      // (nth+n) x m: the constraints are G'[th;x] <= g for scaled original variables x. (Only used to test
+    Vec g;      // feasibility, since it is better conditioned than Mt and d if H is small)
     int rank_deficiency = 0;
     Vec norm_factors;
     std::vector<char> is_equality;
@@ -117,10 +119,10 @@ public:
 };
 
 // ---- linalg.cpp ----
-// Upper triangular U such that S = U'U, stored in the upper part of S. Returns false if a pivot is <= tol*S(j,j)
-bool cholesky(double *S, int n, double tol = 0.0);
-// Relative tolerance on the pivots. (Rounding errors often make them slightly positive when a Hessian is singular)
-constexpr double SINGULAR_TOL = 1e-13;
+// Upper triangular U such that S = U'U, stored in the upper part of S. Returns false if a pivot is not positive
+bool cholesky(double *S, int n);
+// As cholesky, but also returns false if S is singular up to rounding errors
+bool cholesky_nonsingular(double *S, int n);
 void solve_Ut(const Mat &U, double *x); // x <- U'\x
 void solve_U(const Mat &U, double *x);  // x <- U\x
 // X <- A\X (partial pivoting, A is overwritten). Returns det(A), or 0 (and X is then not valid) if A is singular
@@ -149,12 +151,12 @@ struct FeasWorkspace {
     // As is_feasible, but false only if emptiness is proven (Farkas' lemma). Requires that the set is in [-1,1]^n
     bool is_nonempty(int m);
     const double *point() const { return work.u; }
-private:
-    bool is_infeasibility_proven() const;
+    // Do the multipliers from the last solve prove that the set is empty? (eq: a constraint that is an equality)
+    bool is_infeasibility_proven(int eq = -1) const;
 };
-// Settings that are used for the classification of regions (see tree.cpp)
 // Returns false if some of the settings do not exist
 bool set_daqp_settings(DAQPSettings &s, int n, const char *const *names, const double *values);
+// Settings that are used for the classification of regions (see tree.cpp)
 void set_tree_tolerances(FeasWorkspace &ws);
 
 // QP/LP with rows a_k'x <= b_k stored in the columns of At. Persistent => can be solved for several senses
@@ -182,7 +184,6 @@ struct Model {
 };
 // min c'x s.t. At'x <= b
 int solve_lp(const Vec &c, const Mat &At, const Vec &b, Vec &x);
-
 
 // ---- explorer.cpp ----
 // Is a'th <= b violated for all -1 <= th <= 1?
@@ -232,7 +233,8 @@ bool detect_stages(const Mat &A, std::vector<int> &stage_ids);
 constexpr int WORK_LIMIT = 100;
 struct StagewiseResult { std::vector<Region> regions; int status = PDAQP_SOLVED; long long n_lps = 0, n_explored = 0; };
 // Returns false if the method is not applicable. mirror: see mirrored_constraints (empty if the solution is not symmetric)
-bool stagewise(const QP &qp, const Theta &T, const Problem &p, const Theta &Tn, const std::vector<int> &stage_ids,
+// (qp and T0 are the original problem, and p and T the normalized one)
+bool stagewise(const QP &qp, const Theta &T0, const Problem &p, const Theta &T, const std::vector<int> &stage_ids,
                const pdaqp_options &o, std::vector<int> mirror, Clock::time_point t0, double max_work, StagewiseResult &out);
 } // namespace pdaqp
 

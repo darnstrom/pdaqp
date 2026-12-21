@@ -15,8 +15,8 @@ def vrep_2d(A,b,tol = 1e-10):
         for j in range(i+1,m):
             try:
                 v = np.linalg.solve(A[[i,j],:],b[[i,j]])
-            except:# is singular
-                continue 
+            except np.linalg.LinAlgError: # is singular
+                continue
             if np.max(A@v-b) < tol:
                 vs.append(v.flatten())
     if len(vs) == 0: return vs # The slice does not intersect the region

@@ -78,7 +78,7 @@ Explorer::Status Explorer::compute_multipliers_qp() {
     std::copy(Q.v.begin() + Y.v.size(), Q.v.end(), Z.v.begin());
     const Mat HZ = multiply(p.H, Z);
     Mat Hr = multiply(transpose(Z), HZ);
-    if (!cholesky(Hr.v.data(), nz, SINGULAR_TOL)) return Status::Down;
+    if (!cholesky_nonsingular(Hr.v.data(), nz)) return Status::Down;
 
     // x' = xy'Y' + xz'Z', stored such that x(:,l) is the coefficient for parameter l
     Mat xt(n, nth + 1), lam(na, nth + 1);
@@ -233,7 +233,10 @@ bool Explorer::extract_region() {
             for (int l = 0; l <= nth; l++) cr.lam(l, k) /= -p.norm_factors[AS[k]];
     } else cr.lam = Mat();
     if (o.remove_redundant) find_redundant(mt);
-    else is_redundant.assign(mt, 0);
+    else { // (constant halfplanes, and the multipliers of equality constraints, do not limit the region)
+        is_redundant.resize(mt);
+        for (int i = 0; i < mt; i++) is_redundant[i] = ws.sense[i] == DAQP_IMMUTABLE;
+    }
     const int nc = int(std::count(is_redundant.begin(), is_redundant.end(), 0));
     cr.A.r = nth; cr.A.v.reserve(size_t(nc) * nth); cr.b.reserve(nc);
     for (int i = 0; i < mt; i++) {
@@ -248,15 +251,28 @@ bool Explorer::extract_region() {
 // (as minrep in PolyDAQP.jl)
 void Explorer::find_redundant(int mt) {
     DAQPWorkspace *w = &ws.work;
+    const double sing_tol = w->settings->sing_tol;
     is_redundant.assign(mt, -1);
     for (int i = 0; i < mt; i++) if (ws.sense[i] == DAQP_IMMUTABLE) is_redundant[i] = 1;
     for (int i = 0; i < mt; i++) {
         if (is_redundant[i] != -1) continue;
-        reset_daqp_workspace(w);
         ws.sense[i] = DAQP_ACTIVE + DAQP_IMMUTABLE;
-        daqp_add_constraint(w, i, 1.0);
-        const int exitflag = daqp_ldp(w);
-        if (exitflag == DAQP_EXIT_INFEASIBLE) {
+        // DAQP can incorrectly report infeasibility for thin regions => only remove halfplanes if it is proven, and try
+        // again with a lower tolerance if it is not
+        int exitflag;
+        bool proven = false;
+        for (double tol : {sing_tol, std::min(sing_tol, 1e-15)}) {
+            reset_daqp_workspace(w);
+            w->settings->sing_tol = tol;
+            daqp_add_constraint(w, i, 1.0);
+            exitflag = daqp_ldp(w);
+            proven = exitflag == DAQP_EXIT_INFEASIBLE && ws.is_infeasibility_proven(i);
+            if (exitflag != DAQP_EXIT_INFEASIBLE || proven) break;
+            daqp_deactivate_constraints(w);
+            ws.sense[i] = DAQP_ACTIVE + DAQP_IMMUTABLE;
+        }
+        w->settings->sing_tol = sing_tol;
+        if (proven) {
             is_redundant[i] = 1;
             ws.sense[i] &= ~DAQP_ACTIVE; // remains immutable => ignored henceforth
         } else {

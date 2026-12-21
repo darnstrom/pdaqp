@@ -42,6 +42,7 @@ struct Certifier {
         for (Region &cr : CRs)
             for (int i = 0; i < cr.A.c; i++) {
                 const double s = norm2(cr.A.col(i), nth);
+                if (s == 0) continue;
                 for (int l = 0; l < nth; l++) cr.A(l, i) /= s;
                 cr.b[i] /= s;
             }

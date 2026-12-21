@@ -149,3 +149,93 @@ def test_plot():
     p = MPQP(**q)
     p.solve()
     assert 0 < len(p.plot_regions(fix_ids=[1], fix_vals=np.array([0.5]), show=False).data) <= len(p.CRs)
+
+
+def simple_problem():
+    return dict(H=np.eye(2), f=np.zeros(2), F=np.array([[1, 0.5], [0, 1]]), A=np.array([[1.0, 0], [1, 1]]), b=np.ones(2),
+                B=np.array([[0, 0], [0.1, 0]]), thmin=-3 * np.ones(2), thmax=3 * np.ones(2))
+
+
+def test_only_simple_bounds():
+    q = dict(simple_problem(), A=None, B=np.zeros((2, 2)))
+    p = MPQP(**q, bl=-np.ones(2))
+    p.solve()
+    assert len(p.CRs) == 9
+    for th in np.random.default_rng(0).uniform(-3, 3, (100, 2)):
+        assert np.allclose(find_region(p, th).z @ np.append(th, 1), np.clip(-q['F'] @ th, -1, 1))
+
+
+@pytest.mark.parametrize("fixed", [False, True])
+@pytest.mark.parametrize("big", [1e30, np.inf])
+def test_infinite_upper_bound(big, fixed):
+    q = simple_problem()
+    q['B'] = np.array([[0, 1.0], [0.1, 0.5]])
+    if fixed:
+        q['thmin'][1] = q['thmax'][1] = 0.7
+    p = MPQP(**dict(q, b=np.full(2, big)), bl=-np.ones(2))
+    p.solve()
+    p_ref = MPQP(**dict(q, b=np.full(2, 1e3)), bl=-np.ones(2))
+    p_ref.solve()
+    assert len(p.CRs) == len(p_ref.CRs)
+    for th in np.random.default_rng(0).uniform(q['thmin'], q['thmax'], (100, 2)):
+        cr = find_region(p, th[:p.CRs[0].Ath.shape[1]])
+        x = cr.z @ np.append(th[:cr.Ath.shape[1]], 1)
+        assert np.all(q['A'] @ x >= -1 + q['B'] @ th - 1e-8)
+
+
+def test_nan_is_rejected():
+    q = simple_problem()
+    q['f'][0] = np.nan
+    with pytest.raises(ValueError):
+        MPQP(**q).solve()
+
+
+def test_keep_redundant_with_equality():
+    q = random_mpqp(1)
+    p = MPQP(**q, eq_inds=[2])
+    p.solve({'store_dual': True, 'remove_redundant': False})
+    assert check_kkt(q, p, eq=[2]) > 200
+
+
+@pytest.mark.parametrize("scale", [1, 1e-4, 1e-8])
+def test_small_hessian(scale):
+    for seed in range(5):
+        q = random_mpqp(seed)
+        q['H'] = scale * q['H']
+        q['A'] = np.vstack((q['A'], np.eye(3), -np.eye(3)))
+        q['b'] = np.append(q['b'], 3 * np.ones(6))
+        q['B'] = np.vstack((q['B'], np.zeros((6, 2))))
+        p = MPQP(**q)
+        p.solve({'store_dual': True})
+        assert all(find_region(p, th) is not None for th in np.random.default_rng(0).uniform(-1.5, 2, (200, 2)))
+
+
+def test_singular_hessian():
+    n = 4
+    for seed in [0, 1, 2, 3, 37, 42, 113]:  # (the last three have pivots that are positive because of rounding errors)
+        q = random_mpqp(seed, n=n)
+        M = np.random.default_rng(seed).standard_normal((n, n - 1))
+        q['H'] = M @ M.T
+        q['A'] = np.vstack((q['A'], np.eye(n), -np.eye(n)))
+        q['b'] = np.append(q['b'], 3 * np.ones(2 * n))
+        q['B'] = np.vstack((q['B'], np.zeros((2 * n, 2))))
+        p = MPQP(**q)
+        p.solve({'store_dual': True})
+        assert check_kkt(q, p) == 300
+
+
+@pytest.mark.parametrize("seed", [0, 6, 13, 23])
+def test_stages_do_not_depend_on_units(seed):
+    rng, N = np.random.default_rng(seed), 3
+    Ad, Bd = np.eye(2) + 0.3 * rng.standard_normal((2, 2)), rng.standard_normal((2, 1))
+    Ph = np.vstack([np.linalg.matrix_power(Ad, i + 1) for i in range(N)])
+    G = np.block([[np.linalg.matrix_power(Ad, i - j) @ Bd if i >= j else np.zeros((2, 1)) for j in range(N)] for i in range(N)])
+    A, B = np.vstack((np.eye(N), G[0::2])), np.vstack((np.zeros((N, 2)), -Ph[0::2]))
+    n_regions = []
+    for D in ([1, 1], [1e4, 1e-4], [1e-4, 1e4]):
+        for kw in ({}, {'stage_ids': list(range(N)) * 2}):
+            w = 2 / np.array(D)
+            p = MPQP(G.T @ G + 0.1 * np.eye(N), np.zeros(N), G.T @ Ph * D, A, np.ones(2 * N), B * D, -w, w, bl=-np.ones(2 * N), **kw)
+            p.solve()
+            n_regions.append(len(p.CRs))
+    assert len(set(n_regions)) == 1 and n_regions[0] > 5

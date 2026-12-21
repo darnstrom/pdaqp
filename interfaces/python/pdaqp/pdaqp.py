@@ -311,7 +311,7 @@ class MPQP:
         F = np.atleast_2d(np.array(q.F, dtype=float))
         n, nth = F.shape
         m = np.size(q.b)
-        ms = m - (np.shape(q.A)[0] if np.size(q.A) > 0 else m if e['bl'] is not None else 0)
+        ms = m - (0 if q.A is None else np.shape(q.A)[0])
         out_inds = None if q.out_inds is None else np.array(q.out_inds, dtype=int).ravel()
         prob = _lib.Problem(
             n=n, m=m, nth=nth, H=ptr(q.H, (n, n), name='H'), f=ptr(q.f, (n,), name='f'), F=ptr(F, (n, nth), name='F'),

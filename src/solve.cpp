@@ -92,6 +92,15 @@ pdaqp_status load_problem(const pdaqp_problem &p, const pdaqp_theta &t, const pd
         !t.lb || !t.ub || (m > ms && !p.A) || (m > 0 && !p.b) || (t.nc > 0 && (!t.A || !t.b)) ||
         (p.n_out > 0 && !p.out_inds) || o.chunk_size <= 0)
         return PDAQP_INVALID_INPUT;
+    auto is_finite = [](const double *x, size_t len) { return !x || std::all_of(x, x + len, [](double v) { return std::isfinite(v); }); };
+    auto is_bound = [](const double *x, int len, double s) { // (infinite bounds are allowed)
+        return !x || std::all_of(x, x + len, [&](double v) { return s * v > -INFINITY; });
+    };
+    if (!is_finite(p.H, size_t(n) * n) || !is_finite(p.f, n) || !is_finite(p.F, size_t(n) * p.nth) ||
+        !is_finite(p.A, size_t(m - ms) * n) || !is_finite(p.B, size_t(m) * p.nth) || !is_finite(t.lb, p.nth) ||
+        !is_finite(t.ub, p.nth) || !is_finite(t.A, size_t(t.nc) * p.nth) || !is_bound(p.b, m, 1) || !is_bound(p.bl, m, -1) ||
+        !is_bound(t.b, t.nc, 1))
+        return PDAQP_INVALID_INPUT;
     for (int i = 0; i < p.n_out; i++) if (p.out_inds[i] < 0 || p.out_inds[i] >= n) return PDAQP_INVALID_INPUT;
     for (int i = 0; p.bounds_table && i < m; i++)
         if (p.bounds_table[i] < 0 || p.bounds_table[i] >= m) return PDAQP_INVALID_INPUT;
@@ -100,7 +109,6 @@ pdaqp_status load_problem(const pdaqp_problem &p, const pdaqp_theta &t, const pd
     std::vector<int> free_ids, fix_ids;
     for (int i = 0; i < p.nth; i++) {
         const double w = t.ub[i] - t.lb[i];
-        if (!std::isfinite(w)) return PDAQP_INVALID_INPUT;
         if (w < -o.eps_zero) return PDAQP_EMPTY_PARAMETER_REGION;
         (w < o.eps_zero ? fix_ids : free_ids).push_back(i);
     }
@@ -116,7 +124,9 @@ pdaqp_status load_problem(const pdaqp_problem &p, const pdaqp_theta &t, const pd
     q.H = Mat(n, n);
     std::copy_n(p.H, size_t(n) * n, q.H.v.begin());
     reduce(p.F, p.f, n, q.F, q.f);
-    reduce(p.B, p.b, m, q.B, q.b);
+    Vec shift; // from the fixed parameters
+    reduce(p.B, nullptr, m, q.B, shift);
+    for (int i = 0; i < m; i++) q.b.push_back(std::min(p.b[i], 1e30) + shift[i]);
     q.A = Mat(m, n);
     for (int j = 0; j < n; j++) {
         if (j < ms) q.A(j, j) = 1;
@@ -134,7 +144,7 @@ pdaqp_status load_problem(const pdaqp_problem &p, const pdaqp_theta &t, const pd
     for (int k : free_ids) { T.lb.push_back(t.lb[k]); T.ub.push_back(t.ub[k]); }
     for (int i = 0; i < t.nc; i++) {
         const double *ai = t.A + size_t(i) * p.nth;
-        double b = t.b[i];
+        double b = std::min(t.b[i], 1e30);
         for (int id : fix_ids) b -= ai[id] * t.ub[id];
         for (int k = 0; k < nth; k++) a[k] = ai[free_ids[k]];
         T.A.append_col(a.data()); T.b.push_back(b);
@@ -157,7 +167,7 @@ pdaqp_status load_problem(const pdaqp_problem &p, const pdaqp_theta &t, const pd
             for (int j = 0; j < n; j++) row[j] = sgn * q.A(i, j);
             for (int k = 0; k < nth; k++) brow[k] = sgn * q.B(i, k);
             At.append_col(row.data()); Bt.append_col(brow.data());
-            s.b.push_back(b0 + sgn * (q.b[i] - p.b[i])); // (q.b also contains the fixed parameters)
+            s.b.push_back(b0 + sgn * shift[i]);
             s.is_equality.push_back(is_eq);
             soft.push_back(p.is_soft && p.is_soft[i] && !is_eq);
             ids.push_back(i + side * m);
@@ -179,7 +189,7 @@ pdaqp_status load_problem(const pdaqp_problem &p, const pdaqp_theta &t, const pd
     if (ns > 0) {
         Mat R(n, n);
         for (int j = 0; j < n; j++) for (int i = 0; i < n; i++) R(i, j) = (q.H(i, j) + q.H(j, i)) / 2;
-        if (!cholesky(R.v.data(), n, SINGULAR_TOL)) return PDAQP_UNSUPPORTED;
+        if (!cholesky_nonsingular(R.v.data(), n)) return PDAQP_UNSUPPORTED;
         Mat H(n + ns, n + ns), F(n + ns, nth);
         for (int j = 0; j < n; j++) std::copy_n(q.H.col(j), n, H.col(j));
         for (int j = n; j < n + ns; j++) H(j, j) = o.soft_weight;
@@ -199,8 +209,8 @@ pdaqp_status load_problem(const pdaqp_problem &p, const pdaqp_theta &t, const pd
 }
 
 // ---------------------------------------------- Symmetry --------------------------------------------------
-// Is g_i'y <= c_i inactive for all feasible y = (x,th)?
-bool is_never_active(const Mat &G, const Vec &c, const std::vector<char> &is_eq, int i, int nx) {
+// Is g_i'y <= c_i inactive for all feasible y = (th,x)?
+bool is_never_active(const Mat &G, const Vec &c, const std::vector<char> &is_eq, int i, int nth) {
     Mat A = G;
     Vec b = c, g(G.r), obj(G.r), y;
     for (int j = 0; j < G.c; j++) {
@@ -209,7 +219,7 @@ bool is_never_active(const Mat &G, const Vec &c, const std::vector<char> &is_eq,
         A.append_col(g.data()); b.push_back(-c[j]);
     }
     for (int sgn : {1, -1})
-        for (int l = nx; l < G.r; l++) {
+        for (int l = 0; l < nth; l++) {
             std::fill(g.begin(), g.end(), 0.0);
             g[l] = sgn;
             A.append_col(g.data()); b.push_back(1.0);
@@ -223,29 +233,28 @@ bool is_never_active(const Mat &G, const Vec &c, const std::vector<char> &is_eq,
 bool mirrored_constraints(const Problem &p, const Theta &T, std::vector<int> &mirror) {
     if (p.kind == Kind::QP) return false; // (the solution might not be unique)
     const double tol = 1e-9;
-    const int nx = p.n, nth = p.nth, N = p.m + T.A.c;
-    Mat G(nx + nth, N);
+    const int nth = p.nth, ny = nth + p.n, N = p.m + T.A.c;
+    Mat G(ny, N); // constraints on (th,x), where x is relative to the unconstrained solution in the center
     Vec c(N);
     std::vector<char> is_eq(N, 0);
     for (int i = 0; i < N; i++) {
         double *g = G.col(i);
         if (i < p.m) {
-            std::copy_n(p.Mt.col(i), nx, g);
-            for (int l = 0; l < nth; l++) g[nx + l] = -p.d(l, i);
-            c[i] = p.d(nth, i);
+            std::copy_n(p.G.col(i), ny, g);
+            c[i] = p.d(nth, i) * p.norm_factors[i];
             is_eq[i] = p.is_equality[i];
         } else {
-            std::copy_n(T.A.col(i - p.m), nth, g + nx);
+            std::copy_n(T.A.col(i - p.m), nth, g);
             c[i] = T.b[i - p.m];
         }
-        const double s = std::max(norm2(g, nx + nth), 1e-12);
-        for (int l = 0; l < nx + nth; l++) g[l] /= s;
+        const double s = std::max(norm2(g, ny), 1e-12);
+        for (int l = 0; l < ny; l++) g[l] /= s;
         c[i] /= s;
     }
     // Is constraint j constraint i with g multiplied by sg, and c by sc?
     auto same = [&](int i, int j, double sg, double sc) {
         if (is_eq[i] != is_eq[j] || !(std::fabs(c[j] - sc * c[i]) <= tol * std::max(1.0, std::fabs(c[i])))) return false;
-        for (int l = 0; l < nx + nth; l++) if (!(std::fabs(G(l, j) - sg * G(l, i)) <= tol)) return false;
+        for (int l = 0; l < ny; l++) if (!(std::fabs(G(l, j) - sg * G(l, i)) <= tol)) return false;
         return true;
     };
     mirror.assign(N, -1);
@@ -256,7 +265,7 @@ bool mirrored_constraints(const Problem &p, const Theta &T, std::vector<int> &mi
         if (j < N) { mirror[i] = j; mirror[j] = i; continue; }
         for (j = 0; j < N; j++) if (same(i, j, -1, 1) || (is_eq[i] && same(i, j, 1, -1))) break;
         if (j < N) continue;
-        if (is_eq[i] || !is_never_active(G, c, is_eq, i, nx)) return false;
+        if (is_eq[i] || !is_never_active(G, c, is_eq, i, nth)) return false;
     }
     mirror.resize(p.m);
     for (int &j : mirror) if (j >= p.m) j = -1;
@@ -298,11 +307,8 @@ pdaqp_status initial_active_set(const Problem &p, const Theta &T, std::vector<ch
     Mat At(nth + n, mt);
     Vec bu(mt, 1.0);
     for (int l = 0; l < nth; l++) { At(l, p.m + nc + 2 * l) = 1; At(l, p.m + nc + 2 * l + 1) = -1; }
-    for (int i = 0; i < p.m; i++) {
-        for (int l = 0; l < nth; l++) At(l, i) = -p.d(l, i);
-        std::copy_n(p.Mt.col(i), n, At.col(i) + nth);
-        bu[i] = p.d(nth, i);
-    }
+    std::copy(p.G.v.begin(), p.G.v.end(), At.v.begin());
+    std::copy(p.g.begin(), p.g.end(), bu.begin());
     for (int i = 0; i < nc; i++) { std::copy_n(T.A.col(i), nth, At.col(p.m + i)); bu[p.m + i] = T.b[i]; }
     Model lifted(At, bu, {}, sense);
     if (lifted.solve() != DAQP_EXIT_OPTIMAL) return PDAQP_NO_FEASIBLE_PARAMETER;
@@ -320,12 +326,9 @@ std::vector<Bits<W>> get_ignore_masks(const Problem &p, const Theta &T, const st
     Mat At(nth + p.n, p.m + T.A.c);
     Vec bu(p.m + T.A.c);
     std::vector<int> sense(p.m + T.A.c, 0);
-    for (int i = 0; i < p.m; i++) {
-        for (int l = 0; l < nth; l++) At(l, i) = -p.d(l, i);
-        std::copy_n(p.Mt.col(i), p.n, At.col(i) + nth);
-        bu[i] = p.d(nth, i);
-        if (p.is_equality[i]) sense[i] = DAQP_ACTIVE + DAQP_IMMUTABLE;
-    }
+    std::copy(p.G.v.begin(), p.G.v.end(), At.v.begin());
+    std::copy(p.g.begin(), p.g.end(), bu.begin());
+    for (int i = 0; i < p.m; i++) if (p.is_equality[i]) sense[i] = DAQP_ACTIVE + DAQP_IMMUTABLE;
     for (int i = 0; i < T.A.c; i++) { std::copy_n(T.A.col(i), nth, At.col(p.m + i)); bu[p.m + i] = T.b[i]; }
     Model lifted(At, bu, {}, sense);
     for (int j : cands)
@@ -335,7 +338,7 @@ std::vector<Bits<W>> get_ignore_masks(const Problem &p, const Theta &T, const st
                 if (j > i) continue;
                 lifted.sense[i] = lifted.sense[j] = DAQP_ACTIVE + DAQP_IMMUTABLE;
                 lifted.update_sense();
-                ignore = lifted.solve() < 0;
+                ignore = lifted.solve() == DAQP_EXIT_INFEASIBLE;
                 n_lps++;
                 lifted.sense[i] = lifted.sense[j] = 0;
             }
@@ -431,6 +434,22 @@ void explore(const Problem &p, Theta T, const std::vector<char> &AS0, const pdaq
 }
 } // namespace
 
+// Scale the variables in G'[th;x] <= g to make the elements of similar size (Ruiz equilibration)
+static void equilibrate_variables(Mat &G, int nth) {
+    Vec sx(G.r, 1.0), sr(G.c, 1.0), x(G.r), r(G.c);
+    for (int iter = 0; iter < 10; iter++) {
+        std::fill(x.begin(), x.end(), 0.0); std::fill(r.begin(), r.end(), 0.0);
+        for (int i = 0; i < G.c; i++)
+            for (int l = 0; l < G.r; l++) {
+                const double a = sx[l] * sr[i] * std::fabs(G(l, i));
+                x[l] = std::max(x[l], a); r[i] = std::max(r[i], a);
+            }
+        for (int l = nth; l < G.r; l++) if (x[l] > 0) sx[l] /= std::sqrt(x[l]);
+        for (int i = 0; i < G.c; i++) if (r[i] > 0) sr[i] /= std::sqrt(r[i]);
+    }
+    for (int i = 0; i < G.c; i++) for (int l = nth; l < G.r; l++) G(l, i) *= sx[l];
+}
+
 pdaqp_status setup_problem(const QP &q, const Theta &T, Problem &p, Vec &center, Vec &width) {
     const int n = p.n = q.n(), m = p.m = q.m(), nth = p.nth = q.nth();
     // F and B with parameters that are scaled to [-1,1] (the last column is the constant term)
@@ -447,6 +466,13 @@ pdaqp_status setup_problem(const QP &q, const Theta &T, Problem &p, Vec &center,
     const Mat B = normalized(q.B, q.b);
     p.Mt = transpose(q.A);
     p.d = transpose(B);
+    p.G = Mat(nth + n, m); p.g = q.b;
+    for (int i = 0; i < m; i++) {
+        for (int l = 0; l < nth; l++) p.G(l, i) = -p.d(l, i);
+        std::copy_n(p.Mt.col(i), n, p.G.col(i) + nth);
+        p.g[i] = p.d(nth, i);
+    }
+    equilibrate_variables(p.G, nth);
     p.norm_factors.assign(m, 1.0);
     p.is_equality = q.is_equality; p.bounds_table = q.bounds_table; p.out = q.out;
     p.out_lims = output_limits(q);
@@ -475,7 +501,7 @@ pdaqp_status setup_problem(const QP &q, const Theta &T, Problem &p, Vec &center,
         return PDAQP_SOLVED;
     }
     const Mat Hsym = R;
-    if (!cholesky(R.v.data(), n, SINGULAR_TOL)) {
+    if (!cholesky_nonsingular(R.v.data(), n)) {
         // Is H positive semidefinite?
         Mat S = Hsym;
         for (int j = 0; j < n; j++) S(j, j) += 1e-9 * std::max(1.0, std::sqrt(nrm));

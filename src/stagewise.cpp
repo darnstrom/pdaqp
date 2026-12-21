@@ -563,12 +563,28 @@ bool detect_stages(const Mat &A, Ints &stage_ids) {
     return !general.empty() && 2 * n_nested >= general.size();
 }
 
-bool stagewise(const QP &qp0, const Theta &T, const Problem &p, const Theta &Tn, const Ints &stage_ids, const pdaqp_options &o,
+bool stagewise(const QP &qp0, const Theta &T0, const Problem &p, const Theta &T, const Ints &stage_ids, const pdaqp_options &o,
                Ints mirror, Clock::time_point t0, double max_work, StagewiseResult &out) {
     const int m = qp0.m(), n = qp0.n(), nth = qp0.nth();
     if (m == 0) return false;
+    // The parameters are in [-1,1], and the variables and the constraints are scaled, since the tolerances below otherwise
+    // depend on the units. (Only active sets are given by the tail problems => nothing has to be scaled back)
     QP qp = qp0;
-    for (int j = 0; j < n; j++) for (int i = 0; i < n; i++) qp.H(i, j) = (qp0.H(i, j) + qp0.H(j, i)) / 2;
+    Vec sx(n), sr(m, 0.0);
+    for (int j = 0; j < n; j++) sx[j] = qp0.H(j, j) > 0 ? 1 / std::sqrt(qp0.H(j, j)) : 1;
+    for (int j = 0; j < n; j++) {
+        qp.f[j] *= sx[j];
+        for (int i = 0; i < n; i++) qp.H(i, j) = sx[i] * sx[j] * (qp0.H(i, j) + qp0.H(j, i)) / 2;
+        for (int i = 0; i < m; i++) { qp.A(i, j) *= sx[j]; sr[i] = std::hypot(sr[i], qp.A(i, j)); }
+    }
+    for (double &s : sr) s = s > 0 ? 1 / s : 1;
+    for (int j = 0; j < n; j++) for (int i = 0; i < m; i++) qp.A(i, j) *= sr[i];
+    for (int i = 0; i < m; i++) qp.b[i] *= sr[i];
+    for (int l = 0; l < nth; l++) {
+        const double center = (T0.lb[l] + T0.ub[l]) / 2, width = (T0.ub[l] - T0.lb[l]) / 2;
+        for (int j = 0; j < n; j++) { qp.f[j] += sx[j] * qp0.F(j, l) * center; qp.F(j, l) *= sx[j] * width; }
+        for (int i = 0; i < m; i++) { qp.b[i] += sr[i] * qp0.B(i, l) * center; qp.B(i, l) *= sr[i] * width; }
+    }
     Ints var_stages, con_stages, all(m);
     std::iota(all.begin(), all.end(), 0);
     get_stages(qp.A, stage_ids, var_stages, con_stages);
@@ -639,7 +655,7 @@ bool stagewise(const QP &qp0, const Theta &T, const Problem &p, const Theta &Tn,
             Ints mirror_k;
             for (int i : rows) { never_k.push_back(never_active[i]); mirror_k.push_back(mirror[i] >= 0 ? pos[mirror[i]] : -1); }
             std::vector<ActiveSet> found;
-            out.status = solve_stage(k > 1 ? p_tail : p, k > 1 ? Tn_tail : Tn, k > 1 ? tail.A : qp.A, ASs, hrows, Jh, never_k,
+            out.status = solve_stage(k > 1 ? p_tail : p, k > 1 ? Tn_tail : T, k > 1 ? tail.A : qp.A, ASs, hrows, Jh, never_k,
                                      k > 1 ? o_tail : o, k == 1, work_left, mirror_k, t0, found, out);
             ASs = std::move(found);
             for (ActiveSet &as : ASs) { for (int &i : as.AS) i = rows[i]; for (int &i : as.touching) i = rows[i]; }

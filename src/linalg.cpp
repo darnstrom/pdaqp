@@ -5,7 +5,7 @@
 namespace pdaqp {
 double norm2(const double *a, int n) { return std::sqrt(dot(a, a, n)); }
 
-bool cholesky(double *S, int n, double tol) {
+bool cholesky(double *S, int n) {
     for (int j = 0; j < n; j++) {
         double *sj = S + size_t(j) * n;
         for (int i = 0; i < j; i++) {
@@ -13,10 +13,28 @@ bool cholesky(double *S, int n, double tol) {
             sj[i] = (sj[i] - dot(si, sj, i)) / si[i];
         }
         const double piv = sj[j] - dot(sj, sj, j);
-        if (!(piv > tol * sj[j]) || !(piv > 0)) return false;
+        if (!(piv > 0)) return false;
         sj[j] = std::sqrt(piv);
     }
     return true;
+}
+bool cholesky_nonsingular(double *S, int n) {
+    Vec diag(n), e(n);
+    for (int j = 0; j < n; j++) diag[j] = S[size_t(j) * n + j];
+    if (!cholesky(S, n)) return false;
+    // Let D be diagonal such that DSD has ones on the diagonal. Then lambda_min(DSD) >= 1/trace((DSD)^-1) = 1/||(UD)^-1||^2,
+    // which is within a factor n of the bound. (The pivots can be much larger than lambda_min)
+    double tr_inv = 0;
+    for (int k = 0; k < n; k++) { // e = U\e_k
+        std::fill(e.begin(), e.end(), 0.0);
+        e[k] = 1;
+        for (int i = k; i >= 0; i--) {
+            e[i] /= S[size_t(i) * n + i];
+            for (int l = 0; l < i; l++) e[l] -= S[size_t(i) * n + l] * e[i];
+            tr_inv += e[i] * e[i] * diag[i];
+        }
+    }
+    return tr_inv < 1e13;
 }
 void solve_Ut(const Mat &U, double *x) {
     for (int i = 0; i < U.c; i++) x[i] = (x[i] - dot(U.col(i), x, i)) / U(i, i);

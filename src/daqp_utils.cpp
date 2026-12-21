@@ -44,16 +44,17 @@ bool FeasWorkspace::is_nonempty(int m) {
     return true;
 }
 
-// For lam >= 0, all points in the set satisfy 0 <= b'lam - th'(A lam) <= b'lam + ||th|| ||A lam||, with ||th|| <= sqrt(n)
-bool FeasWorkspace::is_infeasibility_proven() const {
-    double bl = 0, Al2 = 0;
-    for (int k = 0; k < work.n_active; k++) bl += std::fmax(work.lam_star[k], 0.0) * b[work.WS[k]];
+// For lam >= 0 (except for the equality), all points in the set satisfy 0 <= b'lam - th'(A lam) <= b'lam + ||A lam||_1, since |th_i| <= 1
+bool FeasWorkspace::is_infeasibility_proven(int eq) const {
+    double bl = 0, Al = 0;
+    auto lam = [&](int k) { return work.WS[k] == eq ? work.lam_star[k] : std::fmax(work.lam_star[k], 0.0); };
+    for (int k = 0; k < work.n_active; k++) bl += lam(k) * b[work.WS[k]];
     for (int i = 0; i < A.r; i++) {
         double v = 0;
-        for (int k = 0; k < work.n_active; k++) v += std::fmax(work.lam_star[k], 0.0) * A(i, work.WS[k]);
-        Al2 += v * v;
+        for (int k = 0; k < work.n_active; k++) v += lam(k) * A(i, work.WS[k]);
+        Al += std::fabs(v);
     }
-    return bl + std::sqrt(A.r * Al2) < 0;
+    return bl + Al < 0;
 }
 
 bool set_daqp_settings(DAQPSettings &s, int n, const char *const *names, const double *values) {
