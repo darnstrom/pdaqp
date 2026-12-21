@@ -8,6 +8,14 @@ p = pdaqp(H,f,F,A,b,B,-1.5*ones(2,1),1.5*ones(2,1));
 info = p.solve();
 assert(strcmp(info.status,'Solved') && info.nCR == 9 && numel(p.CRs) == 9);
 
+if(~exist('OCTAVE_VERSION','builtin')) % Plots (Octave might not have any graphics toolkit)
+    fig = figure('visible','off');
+    p.plot_regions(); assert(numel(findobj(fig,'type','patch')) == 9);
+    clf(fig);
+    p.plot_solution(1); assert(numel(findobj(fig,'type','patch')) == 9);
+    close(fig);
+end
+
 rand('seed',1); randn('seed',1); %#ok<RAND>
 for k = 1:5 % Random problems: check the KKT conditions
     n = 3; nth = 2; m = 8;
@@ -39,8 +47,10 @@ for k = 1:5 % Random problems: check the KKT conditions
 end
 
 % Equality constraints, outputs, lower bounds, and additional limits on the parameter
-p = pdaqp(H,f,F,A,b,B,lb,ub,'eq_inds',2,'out_inds',[3 1]);
-p.solve();
+b2 = b; b2(2) = 0; B2 = B; B2(2,:) = 0; % (x = 0 is always feasible)
+p = pdaqp(H,f,F,A,b2,B2,lb,ub,'eq_inds',2,'out_inds',[3 1]);
+info = p.solve();
+assert(strcmp(info.status,'Solved') && info.nCR > 0);
 assert(all(arrayfun(@(r) any(r.AS == 2),p.CRs)) && size(p.CRs(1).z,1) == 2);
 p = pdaqp(H,f,F,[],ones(3,1),zeros(3,nth),lb,ub,'bl',-ones(3,1),'Ath',[1 1],'bth',0.5);
 p.solve();

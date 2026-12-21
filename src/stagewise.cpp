@@ -6,6 +6,7 @@
 // to the first by combining heads with the active sets from the previous tail.
 #include "internal.hpp"
 #include <atomic>
+#include <iterator>
 #include <numeric>
 #include <unordered_map>
 
