@@ -116,6 +116,159 @@ def test_ill_conditioned(name, out_inds, clipping):
     assert p.build_tree(clipping=clipping).certify().max_error < 1e-4
 
 
+def mpc_problem(N=5):
+    # Double integrator with limits on the control signal and the states
+    A, B = np.array([[1, 1], [0, 1]]), np.array([[0.5], [1]])
+    Phi = np.vstack([np.linalg.matrix_power(A, k + 1) for k in range(N)])
+    G = np.block([[np.linalg.matrix_power(A, k - j) @ B if j <= k else np.zeros((2, 1)) for j in range(N)] for k in range(N)])
+    return dict(H=G.T @ G + 0.1 * np.eye(N), f=np.zeros(N), F=G.T @ Phi, A=np.vstack((np.eye(N), -np.eye(N), G, -G)),
+                b=np.append(np.ones(2 * N), np.full(4 * N, 3.0)), B=np.vstack((np.zeros((2 * N, 2)), -Phi, Phi)),
+                thmin=-3 * np.ones(2), thmax=3 * np.ones(2))
+
+
+def compile_law(path, float_type):
+    subprocess.run(['cc', '-std=c99', '-Wall', '-Wextra', '-Wno-unused-variable', '-Werror', '-shared', '-fPIC', '-o', str(path / 'law.so'),
+                    str(path / 'law.c'), '-lm'], check=True)
+    law, (ctype, dtype) = ctypes.CDLL(str(path / 'law.so')).law_evaluate, {
+        'float': (ctypes.c_float, np.float32), 'double': (ctypes.c_double, np.float64)}[float_type]
+
+    def evaluate(th, n_out):
+        th, x = np.array(th, dtype=dtype), np.zeros(n_out, dtype=dtype)
+        law(th.ctypes.data_as(ctypes.POINTER(ctype)), x.ctypes.data_as(ctypes.POINTER(ctype)))
+        return x
+    return evaluate
+
+
+@pytest.mark.parametrize("options", [{}, {'clipping': True}, {'symmetry': True}, {'lattice': 4}, {'max_rows': 12}])
+@pytest.mark.parametrize("name", ["mpc", "random"])
+def test_lattice(name, options):
+    q, options = mpc_problem() if name == "mpc" else random_mpqp(4), {'lattice': True, **options}
+    if options.get('symmetry') and name == "random":
+        q['f'] = np.zeros(3)
+        q['A'], q['b'], q['B'] = np.vstack((q['A'], -q['A'])), np.tile(q['b'], 2), np.vstack((q['B'], -q['B']))
+        q['thmax'] = -q['thmin']
+    p = MPQP(**q, out_inds=[0, 1])
+    p.solve()
+    bst, ordinary = p.build_tree(**options), p.build_tree(**{k: v for k, v in options.items() if k not in ('lattice', 'max_rows')})
+    assert bst.certify(tol=1e-4).certified
+    assert (bst.mirror_id is not None) == options.get('symmetry', False)
+    assert len(bst.nodes) < len(ordinary.nodes)
+    n_tested = 0
+    for th in np.random.default_rng(1).uniform(q['thmin'], q['thmax'], (300, 2)):
+        cr = find_region(p, th)
+        if cr is None:
+            continue
+        n_tested += 1
+        assert np.allclose(bst.evaluate(th), cr.z @ np.append(th, 1), atol=1e-4)
+        if bst.mirror_id is not None:
+            continue
+        i, n_rows = 0, 0
+        while bst.nodes[i].left_id is not None: # Traverse the nodes
+            node = bst.nodes[i]
+            i, n_rows = node.left_id if node.affine_mapping @ np.append(th, -1) <= 0 else node.right_id, n_rows + 1
+        leaf = bst.nodes[i].lattice
+        z = np.array([out.evaluate(th) for out in leaf])
+        if bst.clipping is not None:
+            z = np.clip(z, *bst.clipping)
+        assert np.allclose(z, bst.evaluate(th), atol=1e-9)
+        laws = [{tuple(law) for term in out.terms for law in term} for out in leaf]
+        assert max(len(x) for x in laws) <= (16 if options['lattice'] is True else options['lattice'])
+        assert n_rows + sum(len(x) for x in laws) <= bst.worst_case_rows
+    assert n_tested > 50
+
+
+def test_lattice_does_not_depend_on_number_of_threads(tmp_path):
+    p = MPQP(**mpc_problem(6), out_inds=[0])
+    p.solve()
+    code = []
+    for num_threads in (1, 2, 8):
+        p.build_tree(lattice=True, num_threads=num_threads).codegen(dir=str(tmp_path), fname='law')
+        code.append((tmp_path / 'law.c').read_text())
+    assert code[0] == code[1] == code[2]
+
+
+@pytest.mark.skipif(shutil.which("cc") is None, reason="no C compiler")
+@pytest.mark.parametrize("float_type, compress", [('float', None), ('float', True), ('double', False), ('double', True)])
+@pytest.mark.parametrize("options", [{}, {'clipping': True}, {'symmetry': True}])
+def test_lattice_codegen(tmp_path, float_type, compress, options):
+    p = MPQP(**mpc_problem(6), out_inds=[0, 2])
+    p.solve()
+    bst = p.build_tree(lattice=True, **options)
+    bst.codegen(dir=str(tmp_path), fname='law', float_type=float_type, compress=compress)
+    evaluate, n_tested = compile_law(tmp_path, float_type), 0
+    for th in np.random.default_rng(2).uniform(-3, 3, (500, 2)):
+        cr = find_region(p, th, tol=-1e-5) # (float32)
+        if cr is not None:
+            n_tested += 1
+            assert np.allclose(evaluate(th, 2), bst.evaluate(th), atol=1e-4)
+    assert n_tested > 100
+
+
+@pytest.mark.skipif(shutil.which("cc") is None, reason="no C compiler")
+@pytest.mark.parametrize("float_type", ['float', 'double'])
+@pytest.mark.parametrize("options", [{}, {'lattice': True}, {'symmetry': True}, {'lattice': True, 'symmetry': True}])
+def test_reduce_parameters(tmp_path, float_type, options):
+    # The solution only depends on two linear combinations of six parameters, where one is fixed
+    q, L = mpc_problem(), np.random.default_rng(4).uniform(-1, 1, (2, 6))
+    q.update(F=q['F'] @ L, B=q['B'] @ L, thmin=-np.ones(6), thmax=np.ones(6))
+    q['thmin'][3] = q['thmax'][3] = 0 if options.get('symmetry') else 0.2
+    p = MPQP(**q)
+    p.solve()
+    bst, sizes = p.build_tree(**options), []
+    assert (bst.mirror_id is not None) == options.get('symmetry', False)
+    for reduce_parameters in (False, True, None):
+        path = tmp_path / str(reduce_parameters)
+        bst.codegen(dir=str(path), fname='law', float_type=float_type, reduce_parameters=reduce_parameters)
+        code, header = (path / 'law.c').read_text(), (path / 'law.h').read_text()
+        assert ('N_REDUCED 2' in code + header) == (reduce_parameters is not False)
+        sizes.append(len(code))
+        evaluate, n_tested = compile_law(path, float_type), 0
+        for th in np.random.default_rng(5).uniform(-1, 1, (300, 6)):
+            if find_region(p, th[p.free_ids], tol=-1e-5) is not None:
+                n_tested += 1
+                assert np.allclose(evaluate(th, 5), bst.evaluate(th), atol=1e-4 if float_type == 'float' else 1e-8)
+        assert n_tested > 100
+    assert sizes[1] < sizes[0]
+
+
+@pytest.mark.skipif(shutil.which("cc") is None, reason="no C compiler")
+def test_reduce_parameters_dual(tmp_path):
+    q, L = mpc_problem(), np.random.default_rng(4).uniform(-1, 1, (2, 6))
+    q.update(F=q['F'] @ L, B=q['B'] @ L, thmin=-np.ones(6), thmax=np.ones(6))
+    p = MPQP(**q)
+    p.solve({'store_dual': True})
+    bst = p.build_tree(dual=True)
+    bst.codegen(dir=str(tmp_path), fname='law', float_type='double', reduce_parameters=True)
+    subprocess.run(['cc', '-Wall', '-Werror', '-shared', '-fPIC', '-o', str(tmp_path / 'law.so'), str(tmp_path / 'law.c'), '-lm'], check=True)
+    law, P, n_tested = ctypes.CDLL(str(tmp_path / 'law.so')).law_evaluate, ctypes.POINTER(ctypes.c_double), 0
+    for th in np.random.default_rng(5).uniform(-1, 1, (300, 6)):
+        if find_region(p, th, tol=-1e-6) is not None:
+            z, lam = np.zeros(5), np.zeros(len(q['b']))
+            law(th.ctypes.data_as(P), z.ctypes.data_as(P), lam.ctypes.data_as(P))
+            assert np.allclose(z, bst.evaluate(th), atol=1e-8) and np.allclose(lam, bst.evaluate_dual(th), atol=1e-7)
+            n_tested += 1
+    assert n_tested > 100
+
+
+def test_parameters_are_not_reduced_if_all_are_needed(tmp_path):
+    p = MPQP(**random_mpqp(5))
+    p.solve()
+    for lattice in (False, True):
+        p.codegen(dir=str(tmp_path), fname='law', lattice=lattice, reduce_parameters=True)
+        assert 'REDUCED' not in (tmp_path / 'law.c').read_text() + (tmp_path / 'law.h').read_text()
+
+
+def test_invalid_lattice_options(tmp_path):
+    p = MPQP(**random_mpqp(5))
+    p.solve({'store_dual': True})
+    for options in ({'lattice': 17}, {'lattice': -1}, {'lattice': True, 'dual': True}, {'lattice': True, 'max_error': 0.1}):
+        with pytest.raises(ValueError):
+            p.build_tree(**options)
+    for options in ({'store_offset': True}, {'store_transpose': True}):
+        with pytest.raises(ValueError):
+            p.codegen(dir=str(tmp_path), fname='law', lattice=True, **options)
+
+
 @pytest.mark.skipif(shutil.which("cc") is None, reason="no C compiler")
 @pytest.mark.parametrize("options", [{}, {'clipping': True}, {'store_offset': True, 'store_transpose': True}])
 def test_codegen(tmp_path, options):

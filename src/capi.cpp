@@ -31,7 +31,7 @@ void pdaqp_default_options(pdaqp_options *o) {
     *o = {1e-12, 1e-12, 1e5, 1e12, 1000, 1, 0, 1, 1, 1, 0, 1e6, 0, -1, nullptr, 0, nullptr, nullptr, nullptr, nullptr};
 }
 void pdaqp_default_tree_options(pdaqp_tree_options *o) {
-    *o = {1e-8, 1e-5, 0.0, 1e12, -1, -1, 20, 0, 0, nullptr, nullptr};
+    *o = {1e-8, 1e-5, 0.0, 1e12, -1, -1, 20, 0, 0, 0, 20, nullptr, nullptr};
 }
 
 pdaqp_status pdaqp_solve(const pdaqp_problem *prob, const pdaqp_theta *theta, const pdaqp_options *opts, pdaqp_solution **sol) {
@@ -138,9 +138,11 @@ pdaqp_status pdaqp_create_tree(const pdaqp_tree_data *data, pdaqp_tree **tree) {
     return guarded([&] {
         const pdaqp_tree_data &d = *data;
         const int nth = d.nth, nz = d.n_out, N = d.n_nodes, nh = d.n_halfplanes, nf = d.n_feedbacks;
+        const int n_leaves = d.n_leaves > 0 ? d.n_leaves : nf;
         if (nth <= 0 || nz <= 0 || N < 0 || nh < 0 || nf <= 0 || d.n_dual < 0 || !d.feedbacks || (d.n_dual > 0 && !d.duals) ||
             (N > 0 && (!d.halfplanes || !d.hp_list || !d.children)) || d.mirror_id >= nth ||
-            (d.mirror_id >= 0 && (!d.center || !d.out_center)))
+            (d.mirror_id >= 0 && (!d.center || !d.out_center)) ||
+            (d.n_leaves > 0 && (d.n_dual > 0 || !d.is_minmax || !d.term_start || !d.law_start || !d.law_ids)))
             return PDAQP_INVALID_INPUT;
         auto t = std::make_unique<pdaqp_tree>();
         auto load = [&](pdaqp::Mat &X, const double *x, int rows, int cols) {
@@ -164,7 +166,7 @@ pdaqp_status pdaqp_create_tree(const pdaqp_tree_data *data, pdaqp_tree **tree) {
         for (int h : t->hp_list) if (h < 0 || h >= nh) return PDAQP_INVALID_INPUT;
         std::vector<int> n_parents(N, 0), level(N, 0), queue;
         for (int c : t->children) {
-            if (c < 0 || c >= N + nf) return PDAQP_INVALID_INPUT;
+            if (c < 0 || c >= N + n_leaves) return PDAQP_INVALID_INPUT;
             if (c < N) n_parents[c]++;
         }
         if (N > 0 && n_parents[0] == 0) queue.push_back(0);
@@ -185,6 +187,26 @@ pdaqp_status pdaqp_create_tree(const pdaqp_tree_data *data, pdaqp_tree **tree) {
             std::copy_n(d.hp_amps, nh, t->hp_amps.begin());
             pdaqp::remove_invalid_laws(*t);
         }
+        // Lattice expressions
+        for (int i = 0; i < d.n_leaves; i++) {
+            pdaqp::Leaf leaf(nz);
+            for (int k = 0; k < nz; k++) {
+                const int e = i * nz + k;
+                leaf[k].is_minmax = d.is_minmax[e] != 0;
+                if (d.term_start[0] != 0 || d.law_start[0] != 0 || d.term_start[e + 1] <= d.term_start[e]) return PDAQP_INVALID_INPUT;
+                for (int j = d.term_start[e]; j < d.term_start[e + 1]; j++) {
+                    if (d.law_start[j + 1] <= d.law_start[j]) return PDAQP_INVALID_INPUT;
+                    leaf[k].terms.emplace_back(d.law_ids + d.law_start[j], d.law_ids + d.law_start[j + 1]);
+                }
+                const std::vector<int> ids = leaf[k].laws();
+                size_t n = 0;
+                for (const auto &term : leaf[k].terms) n = std::max(n, term.size());
+                if (ids.front() < 0 || ids.back() >= nf || ids.size() > 16 || n > ids.size() || leaf[k].terms.size() > 255)
+                    return PDAQP_INVALID_INPUT;
+            }
+            t->leaves.push_back(std::move(leaf));
+        }
+        t->finalize();
         *tree = t.release();
         return PDAQP_SOLVED;
     });
@@ -194,7 +216,9 @@ void pdaqp_get_tree(const pdaqp_tree *t, pdaqp_tree_data *d) {
           t->halfplanes.v.data(), t->feedbacks.v.data(), t->hp_list.data(), t->children.data(),
           data_or_null(t->clipping.v), t->mirror_id, data_or_null(t->center), data_or_null(t->out_center),
           t->n_dual, data_or_null(t->duals.v), t->hp_laws.data(), t->hp_amps.data(),
-          t->params.n, data_or_null(t->params.free_ids), data_or_null(t->params.fixed)};
+          t->params.n, data_or_null(t->params.free_ids), data_or_null(t->params.fixed), int(t->leaves.size()),
+          data_or_null(t->is_minmax), data_or_null(t->term_start), data_or_null(t->law_start), data_or_null(t->law_ids),
+          t->worst_case_rows};
 }
 } // extern "C"
 
@@ -212,7 +236,7 @@ struct Parameter {
         for (int l = 0; l < t->nth; l++) s += a[l] * (mirrored ? 2 * t->center[l] - get(l) : get(l));
         return s;
     }
-    int feedback() const {
+    int leaf() const {
         const int N = int(t->hp_list.size());
         int id = 0;
         while (id < N) {
@@ -226,10 +250,13 @@ struct Parameter {
 extern "C" {
 void pdaqp_evaluate_tree(const pdaqp_tree *t, const double *th, double *z) {
     const Parameter p(t, th);
-    const int id = p.feedback();
+    const int id = p.leaf();
     for (int k = 0; k < t->n_out; k++) {
-        const double *f = t->feedbacks.col(id * t->n_out + k);
-        z[k] = p.value(f) + f[t->nth];
+        auto law = [&](int j) {
+            const double *f = t->feedbacks.col(j * t->n_out + k);
+            return p.value(f) + f[t->nth];
+        };
+        z[k] = t->leaves.empty() ? law(id) : t->leaves[id][k].evaluate(law);
         if (!t->clipping.v.empty()) z[k] = std::min(std::max(z[k], t->clipping(k, 0)), t->clipping(k, 1));
         if (p.mirrored) z[k] = 2 * t->out_center[k] - z[k];
     }
@@ -237,7 +264,7 @@ void pdaqp_evaluate_tree(const pdaqp_tree *t, const double *th, double *z) {
 void pdaqp_evaluate_tree_dual(const pdaqp_tree *t, const double *th, double *lam) {
     if (t->n_dual == 0) return;
     const Parameter p(t, th);
-    const int id = p.feedback();
+    const int id = p.leaf();
     for (int k = 0; k < t->n_dual; k++) {
         const double *f = t->duals.col(id * t->n_dual + k);
         lam[k] = p.value(f) + f[t->nth];
@@ -256,7 +283,7 @@ pdaqp_status pdaqp_certify_tree(const pdaqp_tree *tree, const pdaqp_solution *so
         return PDAQP_SOLVED;
     });
 }
-void pdaqp_default_codegen_options(pdaqp_codegen_options *o) { *o = {"float", nullptr, nullptr, -1, 0, 0}; }
+void pdaqp_default_codegen_options(pdaqp_codegen_options *o) { *o = {"float", nullptr, nullptr, -1, 0, 0, -1}; }
 pdaqp_status pdaqp_codegen(const pdaqp_tree *tree, const char *dir, const char *fname, const pdaqp_codegen_options *opts) {
     if (!tree) return PDAQP_INVALID_INPUT;
     return guarded([&] {

@@ -26,7 +26,7 @@ extern "C" {
 #endif
 
 /* Increased when the structs or the functions below are changed */
-#define PDAQP_ABI_VERSION 1
+#define PDAQP_ABI_VERSION 2
 
 typedef struct pdaqp_solution pdaqp_solution;
 typedef struct pdaqp_tree pdaqp_tree;
@@ -111,7 +111,14 @@ typedef struct {
     int n_candidates;       /* 20 */
     int num_threads;        /* 0: one for each core. (The tree does not depend on the number of threads) */
     int dual;               /* 0, 1: the tree also gives the dual variables (requires store_dual, and disables
-                               clipping, symmetry, and max_error) */
+                               clipping, symmetry, max_error, and lattice) */
+    int lattice;            /* 0. Maximum number of control laws (at most 16) for each output in a leaf, where the laws are
+                               combined with min and max. This often gives trees that require less memory. The outputs can
+                               differ from the solution by, approximately, fb_tol, or by the change of the outputs when the
+                               normalized parameters are moved by 5e-8 (relevant for laws with high gains). 0: a leaf
+                               always is a feedback. Not used if max_error > 0 */
+    int max_rows;           /* 20: leaves with lattice expressions are split if depth + number of laws is more than this, to
+                               limit the worst-case evaluation time (might not be reached, see worst_case_rows) */
     pdaqp_callback callback;/* NULL */
     void *callback_data;
 } pdaqp_tree_options;
@@ -158,7 +165,8 @@ typedef struct {
     const double *halfplanes; /* (nth+1) x n_halfplanes: [a;b] for a'th <= b */
     const double *feedbacks;  /* (nth+1) x n_out x n_feedbacks */
     const int *hp_list;       /* n_nodes: halfplane of each internal node */
-    const int *children;      /* 2 x n_nodes: child if a'th > b, and otherwise. Child c >= n_nodes is feedback c-n_nodes */
+    const int *children;      /* 2 x n_nodes: child if a'th > b, and otherwise. Child c >= n_nodes is feedback c-n_nodes (or
+                                 leaf c-n_nodes if n_leaves > 0) */
     const double *clipping;   /* n_out x 2 (NULL if clipping is not used) */
     int mirror_id;            /* k >= 0: the tree is for th[k] >= center[k], and z(th) = 2 out_center - z(2 center-th) */
     const double *center;     /* nth (NULL if mirror_id < 0) */
@@ -172,6 +180,16 @@ typedef struct {
     int n_parameters;         /* See pdaqp_solution_data. All other data is for the nth free parameters */
     const int *free_ids;
     const double *fixed_values;
+    /* Lattice expressions (only if n_leaves > 0). With e = i*n_out+k, output k in leaf i is max_t min_j z_j, or
+     * min_t max_j z_j if is_minmax[e], for the terms term_start[e] <= t < term_start[e+1]. Here, z_j is output k of the
+     * feedbacks law_ids[j] with law_start[t] <= j < law_start[t+1]. (These are clipped afterwards if clipping is used) */
+    int n_leaves;             /* 0: each leaf is a feedback */
+    const int *is_minmax;     /* n_out*n_leaves */
+    const int *term_start;    /* n_out*n_leaves+1 */
+    const int *law_start;     /* (number of terms)+1 */
+    const int *law_ids;
+    int worst_case_rows;      /* Largest number of halfplanes and control laws (one for each output) that are evaluated, which
+                                 dominates the evaluation time. (Not used in pdaqp_create_tree) */
 } pdaqp_tree_data;
 
 typedef struct {
@@ -179,8 +197,11 @@ typedef struct {
     const char *c_float_store; /* NULL: float_type. Type that is used to store the data */
     const char *int_type;      /* NULL: the smallest type that fits */
     int compress;              /* -1: if it reduces the memory, 0: no, 1: yes */
-    int store_transpose;       /* 0 */
-    int store_offset;          /* 0 */
+    int store_transpose;       /* 0 (has to be 0 for trees with lattice expressions) */
+    int store_offset;          /* 0 (has to be 0 for trees with lattice expressions) */
+    int reduce_parameters;     /* If the tree only depends on a few linear combinations of the parameters: compute these first,
+                                  and store the tree for them. -1: if it reduces the memory and the time, 0: no, 1: if
+                                  possible. Not used if store_transpose or store_offset is used (for their layouts) */
 } pdaqp_codegen_options;
 
 typedef struct {

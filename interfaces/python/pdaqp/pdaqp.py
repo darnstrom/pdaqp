@@ -2,7 +2,7 @@ import ctypes as ct
 import weakref
 from collections import namedtuple
 from dataclasses import dataclass
-from typing import Optional
+from typing import List, Optional
 
 import numpy as np
 
@@ -55,6 +55,21 @@ class Certificate:
 
 
 @dataclass
+class Lattice:
+    """ An output in a leaf node, given by the largest value over the terms of min(term @ (theta,1)), or, if is_minmax is
+    true, by the smallest value over the terms of max(term @ (theta,1)). Each term is a matrix with one control law in each row
+    """
+    is_minmax: bool
+    terms: List[np.ndarray]
+
+    def evaluate(self, theta):
+        th = np.append(theta, 1)
+        if self.is_minmax:
+            return min(np.max(term @ th) for term in self.terms)
+        return max(np.min(term @ th) for term in self.terms)
+
+
+@dataclass
 class BSTNode:
     """ A node in a binary search tree
 
@@ -64,12 +79,15 @@ class BSTNode:
         right_id: id of right child (corresponds to affine_mapping*(theta,-1) > 0)
         affine_mapping: if leaf node maps (theta,1) -> solution,
             if not leaf node it defines the half plane that determines the branching
+        lattice: one Lattice for each output, if the node is a leaf node in a tree with lattice expressions (affine_mapping is
+            then only given if there is a single control law for each output)
 
     """
     parent_id: Optional[int] = None
     left_id: Optional[int] = None
     right_id: Optional[int] = None
     affine_mapping: Optional[np.ndarray] = None
+    lattice: Optional[List[Lattice]] = None
 
 
 def _array(ptr, shape):
@@ -104,6 +122,8 @@ class BinarySearchTree:
         nodes: list of nodes that comprise the tree
         depth: the depth of the tree
         leaf_ids: ids of nodes that are leaf nodes
+        worst_case_rows: the largest number of half planes and control laws (one for each output) that are evaluated for any
+            parameter, which dominates the evaluation time
         clipping: lower and upper limits of the outputs, which are clipped after the leaf node is evaluated (None if not used)
         mirror_id: if this is not None, the tree is for theta[mirror_id] >= center[mirror_id]. The solution for other
             parameters is 2*out_center - z(2*center-theta)
@@ -116,7 +136,8 @@ class BinarySearchTree:
         weakref.finalize(self, lib.pdaqp_free_tree, handle)
         d = _lib.TreeData()
         lib.pdaqp_get_tree(handle, ct.byref(d))
-        N, nf, nth = d.n_nodes, d.n_feedbacks, d.nth
+        N, nf, nth, self.worst_case_rows = d.n_nodes, d.n_feedbacks, d.nth, d.worst_case_rows
+        self._has_lattice, n_leaves = d.n_leaves > 0, d.n_leaves or nf
         self.depth, self._n_out, self._n_dual, self._n_parameters = d.depth, d.n_out, d.n_dual, d.n_parameters
         self.free_ids = _free_ids(d.free_ids, nth)
         halfplanes = _array(d.halfplanes, (d.n_halfplanes, nth + 1))
@@ -126,9 +147,9 @@ class BinarySearchTree:
         self.center = _array(d.center, (nth,)) if d.mirror_id >= 0 else None
         self.out_center = _array(d.out_center, (d.n_out,)) if d.mirror_id >= 0 else None
 
-        # Internal nodes are followed by one leaf node per feedback
-        self.nodes = [BSTNode() for _ in range(N + nf)]
-        self.leaf_ids = list(range(N, N + nf))
+        # Internal nodes are followed by the leaf nodes (one per feedback if there are no lattice expressions)
+        self.nodes = [BSTNode() for _ in range(N + n_leaves)]
+        self.leaf_ids = list(range(N, N + n_leaves))
         for i in range(N):
             node = self.nodes[i]
             node.right_id, node.left_id = d.children[2 * i], d.children[2 * i + 1]
@@ -136,8 +157,18 @@ class BinarySearchTree:
             for c in (node.right_id, node.left_id):
                 if self.nodes[c].parent_id is None:
                     self.nodes[c].parent_id = i
-        for k in range(nf):
-            self.nodes[N + k].affine_mapping = feedbacks[k]
+        for i in range(n_leaves):
+            node = self.nodes[N + i]
+            if not self._has_lattice:
+                node.affine_mapping = feedbacks[i]
+                continue
+            node.lattice = []
+            for k in range(d.n_out):
+                e = i * d.n_out + k
+                node.lattice.append(Lattice(bool(d.is_minmax[e]), [feedbacks[d.law_ids[d.law_start[t]:d.law_start[t + 1]], k]
+                                                                   for t in range(d.term_start[e], d.term_start[e + 1])]))
+            if all(len(out.terms) == 1 and len(out.terms[0]) == 1 for out in node.lattice):
+                node.affine_mapping = np.vstack([out.terms[0] for out in node.lattice])
 
     def _evaluate(self, f, parameter, n):
         th = np.array(parameter, dtype=float).ravel()
@@ -171,7 +202,7 @@ class BinarySearchTree:
                            c.region if found else None)
 
     def codegen(self, dir="codegen", fname="pdaqp", float_type="float", c_float_store=None, int_type=None,
-                compress=None, store_transpose=False, store_offset=False):
+                compress=None, store_transpose=False, store_offset=False, reduce_parameters=None):
         """ Generates C-code for performing the pointlocation.
 
         The generated .c file contains data for the binary search and the function {fname}_evaluate(parameter,solution)
@@ -188,9 +219,17 @@ class BinarySearchTree:
             compress: use a compressed representation of the tree (defaults to if it reduces the memory).
             store_transpose: also store the transposed feedbacks (in {fname}_feedbacks_T).
             store_offset: store the position of the feedback that was used last in {fname}_feedback_offset.
+            reduce_parameters: if the tree only depends on a few linear combinations of the parameters, compute these first
+                and store the tree for them (defaults to if it reduces the memory and the worst-case time). This is not used
+                together with store_transpose or store_offset.
+
+        store_transpose and store_offset cannot be used for trees with lattice expressions.
         """
+        if self._has_lattice and (store_transpose or store_offset):
+            raise ValueError('store_transpose and store_offset are not supported for trees with lattice expressions')
         o = _lib.CodegenOptions(_cbytes(float_type), _cbytes(c_float_store), _cbytes(int_type),
-                                -1 if compress is None else int(compress), int(store_transpose), int(store_offset))
+                                -1 if compress is None else int(compress), int(store_transpose), int(store_offset),
+                                -1 if reduce_parameters is None else int(reduce_parameters))
         status = lib.pdaqp_codegen(self._handle, str(dir).encode(), fname.encode(), ct.byref(o))
         if status == -3:
             raise OSError(f'The code could not be written to {dir}')
@@ -419,6 +458,12 @@ class MPQP:
     def _build_tree(self, verbose=0, **options):
         """ Returns None if the tree could not be built """
         self._check_solved()
+        max_laws = options.pop('lattice', 0)
+        options['lattice'] = 16 if max_laws is True else int(max_laws)
+        if not 0 <= options['lattice'] <= 16:
+            raise ValueError('lattice should be True, False, or the maximum number of control laws (at most 16)')
+        if options['lattice'] and (options.get('dual') or options.get('max_error', 0) > 0):
+            raise ValueError('lattice cannot be combined with dual or max_error')
         o = _lib.TreeOptions()
         lib.pdaqp_default_tree_options(ct.byref(o))
         for key, value in options.items():
@@ -431,7 +476,8 @@ class MPQP:
         _check(status)
         return BinarySearchTree(handle, self.solution) if handle else None
 
-    def build_tree(self, dual=False, clipping=False, symmetry=False, max_error=0.0, max_reals=1e12, num_threads=0, verbose=0):
+    def build_tree(self, dual=False, clipping=False, symmetry=False, max_error=0.0, max_reals=1e12, num_threads=0, verbose=0,
+                   lattice=False, max_rows=20):
         """ Forms a binary search tree.
 
         Args:
@@ -440,16 +486,23 @@ class MPQP:
             symmetry: only consider half of the parameters if the solution is symmetric.
             max_error: allowed error in the outputs.
             max_reals: upper limit on the number of real numbers.
+            lattice: allow several control laws in a leaf, which are combined with min and max (lattice expressions). This
+                often requires significantly less memory, and gives fewer nodes. The number of control laws for each output in
+                a leaf is at most 16, or lattice if this is an integer. The outputs can differ from the solution by,
+                approximately, 1e-5, or by the change of the outputs when the parameters, scaled to [-1,1], are moved by 5e-8.
+                Cannot be combined with dual or max_error.
+            max_rows: with lattice, leaves are split if their depth + number of control laws exceeds this, to limit the
+                worst-case evaluation time. (A target that might not be reached, see BinarySearchTree.worst_case_rows)
         """
         bst = self._build_tree(verbose, dual=int(dual), clipping=int(clipping), symmetry=int(symmetry), max_error=max_error,
-                               max_reals=max_reals, num_threads=num_threads)
+                               max_reals=max_reals, num_threads=num_threads, lattice=lattice, max_rows=max_rows)
         if bst is None:
             raise RuntimeError(f'The tree could not be built (status: {self.solution_info.status}, or max_reals is reached)')
         return bst
 
     def codegen(self, dir="codegen", fname="pdaqp", float_type="float", c_float_store=None, int_type=None, max_reals=1e12,
                 dual=False, clipping=False, store_transpose=False, store_offset=False, symmetry=None, max_error=0.0,
-                compress=None):
+                compress=None, lattice=False, max_rows=20, reduce_parameters=None):
         """ Forms a binary search tree and generates C-code for performing the pointlocation.
 
         See build_tree and BinarySearchTree.codegen for the arguments. By default, symmetries are used if there are any.
@@ -459,9 +512,10 @@ class MPQP:
         if symmetry is None:
             symmetry = not store_offset  # (the offset would be for the feedback of the mirrored parameter)
         bst = self._build_tree(dual=int(dual), clipping=int(clipping), symmetry=int(symmetry), max_error=max_error,
-                               max_reals=max_reals)
+                               max_reals=max_reals, lattice=lattice, max_rows=max_rows)
         if bst is None:
             return -1
         bst.codegen(dir=dir, fname=fname, float_type=float_type, c_float_store=c_float_store, int_type=int_type,
-                    compress=compress, store_transpose=store_transpose, store_offset=store_offset)
+                    compress=compress, store_transpose=store_transpose, store_offset=store_offset,
+                    reduce_parameters=reduce_parameters)
         return 1

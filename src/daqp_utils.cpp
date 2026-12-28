@@ -115,4 +115,21 @@ int solve_lp(const Vec &c, const Mat &At, const Vec &b, Vec &x) {
     x = lp.x;
     return exitflag;
 }
+double largest_ball(const std::vector<Halfplanes> &sets, Vec &x) {
+    const int n = sets[0].A->r;
+    Mat A(n + 1, 0);
+    Vec b, col(n + 1), obj(n + 1, 0.0);
+    for (const Halfplanes &s : sets)
+        for (int i = 0; i < s.m; i++) {
+            std::copy_n(s.A->col(i), n, col.begin());
+            col[n] = 1;
+            A.append_col(col.data());
+            b.push_back((*s.b)[i]);
+        }
+    std::fill(col.begin(), col.end(), 0.0);
+    col[n] = 1; obj[n] = -1;
+    A.append_col(col.data());
+    b.push_back(1.0);
+    return solve_lp(obj, A, b, x) == DAQP_EXIT_OPTIMAL ? x[n] : NAN;
+}
 } // namespace pdaqp

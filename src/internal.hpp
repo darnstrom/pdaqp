@@ -184,6 +184,10 @@ struct Model {
 };
 // min c'x s.t. At'x <= b
 int solve_lp(const Vec &c, const Mat &At, const Vec &b, Vec &x);
+struct Halfplanes { const Mat *A; const Vec *b; int m; }; // {x : a_i'x <= b_i, i < m}
+// Radius (at most 1) of the largest ball in the intersection of the sets, where the halfplanes are normalized (NaN if the
+// LP failed). x is the center, followed by the radius
+double largest_ball(const std::vector<Halfplanes> &sets, Vec &x);
 
 // ---- explorer.cpp ----
 // Is a'th <= b violated for all -1 <= th <= 1?
@@ -250,6 +254,66 @@ struct ParameterMap {
 };
 } // namespace pdaqp
 
+// ---- lattice.cpp ----
+namespace pdaqp {
+// The value of an output: max_t min_{j in t} f_j (or min_t max_{j in t} f_j), where f_j is the law from feedback j
+struct Lattice {
+    bool is_minmax = false;
+    std::vector<std::vector<int>> terms;
+    std::vector<int> laws() const; // (sorted)
+    bool operator<(const Lattice &o) const { return is_minmax != o.is_minmax ? is_minmax < o.is_minmax : terms < o.terms; }
+    template <class Law> double evaluate(Law law) const {
+        double v = is_minmax ? INFINITY : -INFINITY;
+        for (const auto &t : terms) {
+            double u = is_minmax ? -INFINITY : INFINITY;
+            for (int j : t) u = is_minmax ? std::max(u, law(j)) : std::min(u, law(j));
+            v = is_minmax ? std::min(v, u) : std::max(v, u);
+        }
+        return v;
+    }
+};
+using Leaf = std::vector<Lattice>; // one for each output
+
+class LatticeBuilder {
+public:
+    // Law j is from feedback j if j < (number of feedbacks), and otherwise from laws[j-(number of feedbacks)]
+    struct Candidate { Leaf leaf; std::vector<Mat> laws; };
+    // lims is empty if clipping is not used. (References are kept to all of the data)
+    LatticeBuilder(const std::vector<Region> &CRs, std::vector<const Mat *> fbs, const std::vector<int> &fb_ids, const Mat &lims,
+                   int max_laws, int max_rows, double tol, const Problem &p);
+    // Try to find a lattice expression for each output that is correct in all of the regions, within the cell Ac'th <= bc.
+    // points contains a known point in each region (or NULL). Can be called in parallel with different workspaces
+    bool find_leaf(FeasWorkspace &ws, const std::vector<int> &regs, const Mat &Ac, const Vec &bc,
+                   const std::vector<const double *> &points, Candidate &out) const;
+    Leaf single_law_leaf(int f) const;
+    // Laws (f*n_out+k) of a feedback that are not saturated, where equal laws have the same number
+    const std::vector<int> &unsaturated_laws(int f) const { return free_laws[f]; }
+private:
+    struct TermSearch;
+    const std::vector<Region> &CRs;
+    const Problem &p;
+    std::vector<const Mat *> fbs;
+    const std::vector<int> &fb_ids;
+    const Mat &lims;
+    const int max_laws, max_rows;
+    const double tol;
+    const int nth, nz, nf;
+    bool can_solve;
+    std::vector<int> rep, side; // Output k is the same for f and rep_of(f,k). Is it saturated at the upper (1) or lower (-1) limit?
+    std::vector<std::vector<int>> free_laws;
+    const double *law(int f, int k) const { return fbs[f]->col(k); }
+    int rep_of(int f, int k) const { return rep[size_t(f) * nz + k]; }
+    int side_of(int f, int k) const { return side[size_t(f) * nz + k]; }
+    bool is_same(const double *a, const double *b) const;
+    bool solve_law(const Vec &th, Mat &z) const;
+    int missing_law(std::vector<Mat> &laws, const Vec &x, const Vec &y, int k, double sgn) const;
+};
+// Order the laws in the leaves such that few are evaluated. leaf_points are the points (columns of points) in each leaf
+void order_leaves(std::vector<Leaf> &leaves, const std::vector<std::vector<int>> &leaf_points, const Mat &points, const Mat &laws,
+                  const Mat &lims, int nt);
+Mat sample_parameters(const std::vector<Region> &CRs, int mirror_id, int nt, Vec &n_points);
+} // namespace pdaqp
+
 struct pdaqp_solution {
     pdaqp::Problem prob;
     std::vector<pdaqp::Region> regions;
@@ -271,7 +335,14 @@ struct pdaqp_tree {
     std::vector<int> hp_laws;
     pdaqp::Vec hp_amps;
     pdaqp::ParameterMap params;
+    // Lattice expressions. If there are none, leaf i is feedback i
+    std::vector<pdaqp::Leaf> leaves;
+    std::vector<int> is_minmax, term_start, law_start, law_ids; // (see pdaqp_tree_data)
+    int worst_case_rows = 0;
     int n_feedbacks() const { return feedbacks.c / n_out; }
+    int n_leaves() const { return leaves.empty() ? n_feedbacks() : int(leaves.size()); }
+    // Call when the tree is complete to set worst_case_rows and the arrays with the lattice expressions
+    void finalize();
 };
 
 namespace pdaqp {

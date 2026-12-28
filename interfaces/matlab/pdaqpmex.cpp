@@ -166,9 +166,11 @@ static mxArray *build_tree(const pdaqp_solution *sol, const mxArray *s) {
     o.clipping = o.symmetry = 0;
     set(s, "hp_tol", o.hp_tol); set(s, "fb_tol", o.fb_tol); set(s, "max_error", o.max_error); set(s, "max_reals", o.max_reals);
     set(s, "clipping", o.clipping); set(s, "symmetry", o.symmetry); set(s, "n_candidates", o.n_candidates);
-    set(s, "num_threads", o.num_threads); set(s, "dual", o.dual);
+    set(s, "num_threads", o.num_threads); set(s, "dual", o.dual); set(s, "lattice", o.lattice); set(s, "max_rows", o.max_rows);
     pdaqp_tree *tree = nullptr;
     const pdaqp_status status = pdaqp_build_tree(sol, &o, &tree);
+    if (status == PDAQP_INVALID_INPUT && o.lattice != 0)
+        mexErrMsgIdAndTxt("pdaqp:input", "lattice should be at most 16, and cannot be combined with dual or max_error");
     if (status == PDAQP_INVALID_INPUT && o.dual)
         mexErrMsgIdAndTxt("pdaqp:input", "The dual variables are not available (solve with the setting store_dual)");
     check(status);
@@ -193,6 +195,26 @@ static mxArray *tree_data(const pdaqp_tree *tree) {
     add(a, "center", matrix(d.center, d.center ? d.nth : 0, d.center ? 1 : 0));
     add(a, "out_center", matrix(d.out_center, d.out_center ? d.n_out : 0, d.out_center ? 1 : 0));
     add(a, "free_ids", free_ids(d.free_ids, d.nth));
+    add(a, "worst_case_rows", d.worst_case_rows);
+    const char *names[] = {"is_minmax", "terms"}; // leaves(i,k) is output k in leaf i
+    mxArray *leaves = mxCreateStructMatrix(d.n_leaves, d.n_out, 2, names);
+    for (int i = 0; i < d.n_leaves; i++)
+        for (int k = 0; k < d.n_out; k++) {
+            const int e = i * d.n_out + k, n_terms = d.term_start[e + 1] - d.term_start[e];
+            mxArray *terms = mxCreateCellMatrix(n_terms, 1);
+            for (int t = 0; t < n_terms; t++) {
+                const int *law = d.law_ids + d.law_start[d.term_start[e] + t];
+                const int n_laws = d.law_start[d.term_start[e] + t + 1] - d.law_start[d.term_start[e] + t];
+                mxArray *x = mxCreateDoubleMatrix(n_laws, d.nth + 1, mxREAL);
+                for (int j = 0; j < n_laws; j++)
+                    for (int l = 0; l <= d.nth; l++)
+                        mxGetPr(x)[l * n_laws + j] = d.feedbacks[(size_t(law[j]) * d.n_out + k) * (d.nth + 1) + l];
+                mxSetCell(terms, t, x);
+            }
+            mxSetField(leaves, k * d.n_leaves + i, "is_minmax", mxCreateLogicalScalar(d.is_minmax[e] != 0));
+            mxSetField(leaves, k * d.n_leaves + i, "terms", terms);
+        }
+    add(a, "leaves", leaves);
     return a;
 }
 
@@ -236,6 +258,11 @@ static void codegen(const pdaqp_tree *tree, const mxArray *s) {
     if (const char *x = get_string(s, "c_float_store")) o.c_float_store = x;
     if (const char *x = get_string(s, "int_type")) o.int_type = x;
     set(s, "compress", o.compress); set(s, "store_transpose", o.store_transpose); set(s, "store_offset", o.store_offset);
+    set(s, "reduce_parameters", o.reduce_parameters);
+    pdaqp_tree_data d;
+    pdaqp_get_tree(tree, &d);
+    if (d.n_leaves > 0 && (o.store_transpose || o.store_offset))
+        mexErrMsgIdAndTxt("pdaqp:input", "store_transpose and store_offset are not supported for trees with lattice expressions");
     check(pdaqp_codegen(tree, get_string(s, "dir"), get_string(s, "fname"), &o));
 }
 

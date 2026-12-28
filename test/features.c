@@ -138,6 +138,39 @@ int main(int argc, char **argv){
             CHECK(fabs(z1-z2-0.1) < 1e-9);
             pdaqp_free_tree(tree2); pdaqp_free_solution(sol2);
         }
+        { /* Lattice expressions, and a copy of such a tree with changed feedbacks */
+            pdaqp_tree *tree2 = NULL;
+            pdaqp_tree_data td;
+            double *fbs, z1, z2;
+            int n_wrong = 0;
+            pdaqp_free_tree(tree); tree = NULL;
+            to.lattice = 16; to.clipping = 0; /* (otherwise, a single law is enough) */
+            CHECK(pdaqp_build_tree(sol,&to,&tree) == PDAQP_SOLVED);
+            CHECK(pdaqp_certify_tree(tree,sol,1e-8,1e-4,4,&c,NULL,NULL) == PDAQP_SOLVED && c.certified);
+            pdaqp_get_tree(tree,&td);
+            printf("  lattice: %d nodes, %d leaves, worst-case rows %d\n",td.n_nodes,td.n_leaves,td.worst_case_rows);
+            CHECK(td.n_leaves > 0 && td.law_start[td.term_start[td.n_leaves]] >= 3*td.n_leaves);
+            if(argc > 1){
+                pdaqp_default_codegen_options(&co);
+                co.compress = k;
+                CHECK(pdaqp_codegen(tree,argv[1],k ? "mpc_lattice_compressed" : "mpc_lattice",&co) == PDAQP_SOLVED);
+                co.store_offset = 1;
+                CHECK(pdaqp_codegen(tree,argv[1],"invalid",&co) == PDAQP_INVALID_INPUT);
+            }
+            fbs = malloc(3*td.n_feedbacks*sizeof(double));
+            for(i=0; i<3*td.n_feedbacks; i++) fbs[i] = td.feedbacks[i] + (i%3 == 0);
+            td.feedbacks = fbs;
+            CHECK(pdaqp_create_tree(&td,&tree2) == PDAQP_SOLVED);
+            free(fbs);
+            for(i=0; i<100; i++){
+                th[0] = 0.4*(i%10)-1.9; th[1] = 0.2*(i/10)-0.9;
+                pdaqp_evaluate_tree(tree,th,&z1); pdaqp_evaluate_tree(tree2,th,&z2);
+                n_wrong += fabs(z2-z1-th[0]) > 1e-9;
+            }
+            CHECK(n_wrong == 0);
+            pdaqp_free_tree(tree2);
+            pdaqp_default_tree_options(&to); to.num_threads = 4;
+        }
         pdaqp_free_tree(tree); pdaqp_free_solution(sol);
         p.stage_ids = NULL; o.detect_stages = 0;
     }
