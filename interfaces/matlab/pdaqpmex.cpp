@@ -167,10 +167,10 @@ static mxArray *build_tree(const pdaqp_solution *sol, const mxArray *s) {
     set(s, "hp_tol", o.hp_tol); set(s, "fb_tol", o.fb_tol); set(s, "max_error", o.max_error); set(s, "max_reals", o.max_reals);
     set(s, "clipping", o.clipping); set(s, "symmetry", o.symmetry); set(s, "n_candidates", o.n_candidates);
     set(s, "num_threads", o.num_threads); set(s, "dual", o.dual); set(s, "lattice", o.lattice); set(s, "max_rows", o.max_rows);
+    if (o.lattice < 0 || o.lattice > 16 || (o.lattice > 0 && (o.dual || o.max_error > 0))) // (ignored by the library with dual or max_error)
+        mexErrMsgIdAndTxt("pdaqp:input", "lattice should be at most 16, and cannot be combined with dual or max_error");
     pdaqp_tree *tree = nullptr;
     const pdaqp_status status = pdaqp_build_tree(sol, &o, &tree);
-    if (status == PDAQP_INVALID_INPUT && o.lattice != 0)
-        mexErrMsgIdAndTxt("pdaqp:input", "lattice should be at most 16, and cannot be combined with dual or max_error");
     if (status == PDAQP_INVALID_INPUT && o.dual)
         mexErrMsgIdAndTxt("pdaqp:input", "The dual variables are not available (solve with the setting store_dual)");
     check(status);

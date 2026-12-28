@@ -100,11 +100,12 @@ assert(fails(@() pdaqp(H,f,F,A,b,B(1:2,:),lb,ub)));
 assert(fails(@() pdaqp(H,f,F,A,b,B,lb,ub,'eq_inds',9)));
 assert(fails(@() example.build_tree('dual',true)));
 assert(fails(@() example.build_tree('lattice',true,'max_error',0.1)));
+assert(fails(@() example.build_tree('lattice',17)));
 assert(fails(@() example.codegen('lattice',true,'store_offset',true)));
 info = example.solve(struct('region_limit',1)); assert(strcmp(info.status,'RegionLimitReached'));
 
 % The memory is freed
-clear p q example tree clipped CR
+clear p q example tree clipped lattice CR
 if(mislocked('pdaqpmex')), warning('pdaqp:test','Some solutions or trees have not been freed'); end
 fprintf('All tests passed\n');
 end
