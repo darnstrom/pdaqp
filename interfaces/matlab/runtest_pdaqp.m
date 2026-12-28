@@ -42,6 +42,18 @@ for k = 1:5 % Random problems: check the KKT conditions
         assert(norm(H*x+f+F*th+A'*lam) < 1e-6);
         assert(norm(x-Z(:,j)) < 1e-6 && norm(lam-L(:,j)) < 1e-5);
     end
+    lattice = p.build_tree('lattice',true); % Several laws in each leaf
+    c = lattice.certify(1e-4); assert(c.certified);
+    Zl = lattice.evaluate(TH); assert(max(abs(Z(:)-Zl(:))) < 1e-4);
+    d = lattice.data; N = numel(d.hp_list);
+    for j = 1:20
+        i = 1; th = TH(:,j);
+        while(i <= N), h = d.halfplanes(d.hp_list(i),:); i = d.children(2-(h(1:end-1)*th > h(end)),i); end
+        for q = 1:n
+            l = d.leaves(i-N,q); s = 1-2*l.is_minmax;
+            assert(abs(s*max(cellfun(@(t) min(s*t*[th;1]),l.terms))-Zl(q,j)) < 1e-9);
+        end
+    end
     i = 1; th = TH(:,1); d = tree.data; N = numel(d.hp_list); % Traverse the nodes
     while(i <= N), h = d.halfplanes(d.hp_list(i),:); i = d.children(2-(h(1:end-1)*th > h(end)),i); end
     assert(norm(d.feedbacks{i-N}*[th;1]-Z(:,1)) < 1e-9);
@@ -78,6 +90,7 @@ dir = tempname();
 assert(example.codegen('dir',dir,'fname','law','float_type','double'));
 assert(exist(fullfile(dir,'law.c'),'file') == 2 && exist(fullfile(dir,'law.h'),'file') == 2);
 assert(~example.codegen('dir',dir,'max_reals',1));
+assert(example.codegen('dir',dir,'fname','law','lattice',true,'reduce_parameters',true));
 if(exist('OCTAVE_VERSION','builtin')), confirm_recursive_rmdir(false,'local'); end
 rmdir(dir,'s');
 
@@ -86,10 +99,13 @@ assert(fails(@() example.solve(struct('not_a_setting',1))));
 assert(fails(@() pdaqp(H,f,F,A,b,B(1:2,:),lb,ub)));
 assert(fails(@() pdaqp(H,f,F,A,b,B,lb,ub,'eq_inds',9)));
 assert(fails(@() example.build_tree('dual',true)));
+assert(fails(@() example.build_tree('lattice',true,'max_error',0.1)));
+assert(fails(@() example.build_tree('lattice',17)));
+assert(fails(@() example.codegen('lattice',true,'store_offset',true)));
 info = example.solve(struct('region_limit',1)); assert(strcmp(info.status,'RegionLimitReached'));
 
 % The memory is freed
-clear p q example tree clipped CR
+clear p q example tree clipped lattice CR
 if(mislocked('pdaqpmex')), warning('pdaqp:test','Some solutions or trees have not been freed'); end
 fprintf('All tests passed\n');
 end

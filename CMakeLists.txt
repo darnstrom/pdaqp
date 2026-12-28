@@ -22,8 +22,8 @@ option(PDAQP_BUILD_TESTS "Build the tests" OFF)
 set(PDAQP_DAQP_VERSION v0.12.1)
 set(DAQP_ROOT "" CACHE PATH "Installation of DAQP")
 set(DAQP_SOURCE_DIR "" CACHE PATH "Source code of DAQP")
-add_library(pdaqp src/linalg.cpp src/daqp_utils.cpp src/explorer.cpp src/solve.cpp src/stagewise.cpp src/tree.cpp
-  src/certify.cpp src/codegen.cpp src/capi.cpp)
+add_library(pdaqp src/linalg.cpp src/daqp_utils.cpp src/explorer.cpp src/solve.cpp src/stagewise.cpp src/lattice.cpp
+  src/tree.cpp src/certify.cpp src/codegen.cpp src/capi.cpp)
 if(DAQP_ROOT)
   find_library(DAQP_LIBRARY daqp PATHS ${DAQP_ROOT}/lib NO_DEFAULT_PATH REQUIRED)
   target_include_directories(pdaqp PRIVATE ${DAQP_ROOT}/include/daqp)

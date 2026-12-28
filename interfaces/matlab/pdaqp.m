@@ -96,9 +96,16 @@ classdef pdaqp < handle
         %    max_error: allowed error in the outputs
         %    max_reals: upper limit on the number of real numbers
         %    num_threads: number of threads (0: one for each core)
+        %    lattice: allow several control laws in a leaf, which are combined with min and max. This often requires
+        %             significantly less memory. The value is the largest number of laws for each output (at most 16), or
+        %             true (= 16). The outputs can differ from the solution by, approximately, 1e-5, or by the change of the
+        %             outputs when the parameters, scaled to [-1,1], are moved by 5e-8. Not together with dual or max_error
+        %    max_rows: with lattice, leaves are split if their depth + number of laws exceeds this, to limit the worst-case
+        %              evaluation time (default: 20). It might not be reached, see data.worst_case_rows
         % An empty matrix is returned if the tree could not be built
             if(isempty(obj.solution)), error('pdaqp:input','The problem has to be solved first'); end
             options = pdaqp_options(pdaqp.tree_options(),varargin{:});
+            if(islogical(options.lattice) && ~isempty(options.lattice)), options.lattice = 16*options.lattice; end
             ptr = pdaqpmex('build_tree',obj.solution.ptr,options);
             if(ptr == 0), tree = []; else, tree = pdaqp_tree(ptr,obj.solution); end
         end
@@ -168,7 +175,8 @@ classdef pdaqp < handle
 
     methods (Static, Access = protected)
         function names = tree_options()
-            names = {'hp_tol','fb_tol','max_error','max_reals','clipping','symmetry','n_candidates','num_threads','dual'};
+            names = {'hp_tol','fb_tol','max_error','max_reals','clipping','symmetry','n_candidates','num_threads','dual', ...
+                'lattice','max_rows'};
         end
         function x = reals(x,dims,name)
             if(~isequal(size(x),dims) && ~(isempty(x) && prod(dims) == 0))

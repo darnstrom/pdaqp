@@ -95,6 +95,19 @@ which will create the following directory:
 │   ├── pointlocation.c
 │   └── pointlocation.h
 ```
+The generated code often requires significantly less memory with the option `lattice`:
+```python
+mpQP.codegen(dir="codegen", fname="pointlocation", lattice=True)
+```
+A leaf in the tree can then contain several control laws, which are combined with min and max. This also applies to
+`mpQP.build_tree`, where the attribute `worst_case_rows` of the tree is the largest number of half planes and control laws that
+are evaluated for any parameter. The option `max_rows` limits this number (if possible), to give a shorter worst-case time or
+less memory. The outputs can differ slightly from the exact solution: typically by around 1e-5, but by more (for example, 1e-3)
+for ill-conditioned problems. The largest difference for a tree is given by `certify`.
+
+If the tree only depends on a few linear combinations of the parameters, the generated code first computes these if this reduces
+the memory and the worst-case time (see the option `reduce_parameters`). The tree, and its solution, are not affected by this.
+
 The critical regions and the optimal solution can be plotted with the commands
 ```python
 mpQP.plot_regions()

@@ -10,7 +10,10 @@ classdef pdaqp_tree < handle
         % Struct with the tree. Node i is an internal node if i <= numel(hp_list), with the halfplane h =
         % halfplanes(hp_list(i),:). The next node is children(1,i) if h(1:end-1)*theta > h(end), and children(2,i) otherwise.
         % Other nodes are leaves with the solution feedbacks{i-numel(hp_list)}*[theta;1]. Here, theta only contains the
-        % parameters in free_ids (the ones with thmin < thmax)
+        % parameters in free_ids (the ones with thmin < thmax).
+        % With lattice expressions, output k in the leaf i-numel(hp_list) is instead given by l = leaves(i-numel(hp_list),k),
+        % as the largest value over the terms of min(l.terms{t}*[theta;1]) (or smallest of max(...) if l.is_minmax is true).
+        % worst_case_rows is the largest number of halfplanes and control laws that are evaluated for any parameter
         data;
     end
     properties (Access = protected)
@@ -53,6 +56,9 @@ classdef pdaqp_tree < handle
         %    compress: use a compressed representation (default: if it reduces the memory)
         %    store_transpose: also store the transposed feedbacks
         %    store_offset: store the position of the feedback that was used last
+        %    reduce_parameters: first compute a few linear combinations of the parameters, if the tree only depends on these
+        %                       (default: if it reduces the memory and the worst-case time)
+        % store_transpose and store_offset cannot be used for trees with lattice expressions
             o = pdaqp_options(pdaqp_tree.codegen_options(),varargin{:});
             if(isempty(o.dir)), o.dir = 'codegen'; end
             if(isempty(o.fname)), o.fname = 'pdaqp'; end
@@ -62,7 +68,8 @@ classdef pdaqp_tree < handle
 
     methods (Static)
         function names = codegen_options()
-            names = {'dir','fname','float_type','c_float_store','int_type','compress','store_transpose','store_offset'};
+            names = {'dir','fname','float_type','c_float_store','int_type','compress','store_transpose','store_offset', ...
+                'reduce_parameters'};
         end
     end
 end

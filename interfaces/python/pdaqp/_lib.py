@@ -5,7 +5,7 @@ import signal
 import sys
 import threading
 
-ABI_VERSION = 1
+ABI_VERSION = 2
 D, I = ct.POINTER(ct.c_double), ct.POINTER(ct.c_int)
 P = ct.c_void_p
 CALLBACK = ct.CFUNCTYPE(ct.c_int, ct.c_int, ct.c_longlong, ct.c_longlong, P)
@@ -26,7 +26,8 @@ Options = _struct(
     callback_data=P)
 TreeOptions = _struct(
     "TreeOptions", hp_tol=ct.c_double, fb_tol=ct.c_double, max_error=ct.c_double, max_reals=ct.c_double, clipping=ct.c_int,
-    symmetry=ct.c_int, n_candidates=ct.c_int, num_threads=ct.c_int, dual=ct.c_int, callback=CALLBACK, callback_data=P)
+    symmetry=ct.c_int, n_candidates=ct.c_int, num_threads=ct.c_int, dual=ct.c_int, lattice=ct.c_int,
+    max_rows=ct.c_int, callback=CALLBACK, callback_data=P)
 Info = _struct(
     "Info", status=ct.c_int, solve_time=ct.c_double, total_time=ct.c_double, n_regions=ct.c_longlong,
     n_explored=ct.c_longlong, n_lps=ct.c_longlong, nth=ct.c_int, n_out=ct.c_int, symmetric=ct.c_int, n_constraints=ct.c_int,
@@ -35,9 +36,10 @@ Region = _struct("Region", n_active=ct.c_int, nc=ct.c_int, active_set=I, A=D, b=
 TreeData = _struct(
     "TreeData", nth=ct.c_int, n_out=ct.c_int, n_halfplanes=ct.c_int, n_feedbacks=ct.c_int, n_nodes=ct.c_int, depth=ct.c_int,
     halfplanes=D, feedbacks=D, hp_list=I, children=I, clipping=D, mirror_id=ct.c_int, center=D, out_center=D,
-    n_dual=ct.c_int, duals=D, hp_laws=I, hp_amps=D, n_parameters=ct.c_int, free_ids=I, fixed_values=D)
+    n_dual=ct.c_int, duals=D, hp_laws=I, hp_amps=D, n_parameters=ct.c_int, free_ids=I, fixed_values=D,
+    n_leaves=ct.c_int, is_minmax=I, term_start=I, law_start=I, law_ids=I, worst_case_rows=ct.c_int)
 CodegenOptions = _struct("CodegenOptions", float_type=ct.c_char_p, c_float_store=ct.c_char_p, int_type=ct.c_char_p,
-                         compress=ct.c_int, store_transpose=ct.c_int, store_offset=ct.c_int)
+                         compress=ct.c_int, store_transpose=ct.c_int, store_offset=ct.c_int, reduce_parameters=ct.c_int)
 CertificateData = _struct(
     "CertificateData", max_error=ct.c_double, certified=ct.c_int, n_leaves=ct.c_longlong, n_pairs=ct.c_longlong,
     leaf=ct.c_int, output=ct.c_int, region=ct.c_longlong, radius=ct.c_double)

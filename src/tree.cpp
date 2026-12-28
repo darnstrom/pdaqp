@@ -4,6 +4,7 @@
 #include <climits>
 #include <condition_variable>
 #include <limits>
+#include <map>
 #include <memory>
 #include <numeric>
 #include <unordered_map>
@@ -12,6 +13,7 @@ namespace pdaqp {
 namespace {
 
 constexpr double EPS_GAP = 1e-8 + 1e-12;
+constexpr int EMPTY_LEAF = -2; // Leaf without regions, which is removed when the tree is folded
 
 struct Facet { int hp; signed char sign; }; // a'th <= b (1) or a'th >= b (-1) in the region
 struct Branch { int hp; int sign; };
@@ -20,7 +22,7 @@ using Facets = std::vector<Facet>; // sorted by hp
 
 struct Worker {
     FeasWorkspace ws;
-    std::vector<int> fb_stamp, hp_stamp, hp_neg, hp_pos;
+    std::vector<int> fb_stamp, law_stamp, hp_stamp, hp_neg, hp_pos;
     std::vector<char> hp_several;
     int stamp = 0, hstamp = 0;
     Worker(int nth, int nc_max) : ws(nth, nc_max, nth / 2.0) { set_tree_tolerances(ws); }
@@ -43,6 +45,7 @@ struct Split {
     std::vector<int> regs[2]; // regions with points above/below the halfplane
     Witnesses wits[2];
     int leaf[2] = {-1, -1};   // feedback that can be used in all of the regions (-1 if there is none)
+    std::unique_ptr<LatticeBuilder::Candidate> lattice[2]; // lattice expressions that can be used in all of the regions
 };
 
 bool is_inside(const double *p, const FeasWorkspace &ws, int m, double tol) { // (the first halfplane is ignored)
@@ -68,6 +71,14 @@ struct Builder {
     // Tree: child[i] is the first of the two children (-1 for leaves, where hp_list is the feedback)
     std::vector<int> hp_list, child;
     int depth = 0;
+    // Lattice expressions (NULL if these are not used). Leaves >= nfb in hp_list are lattice_leaves[leaf-nfb]
+    std::unique_ptr<LatticeBuilder> lattice;
+    std::vector<double> region_weights;
+    int n_free_laws = 0;        // number of laws that are not saturated
+    std::vector<Leaf> lattice_leaves;
+    std::map<Leaf, int> lattice_ids;
+    std::vector<Mat> new_laws;  // feedbacks nfb, nfb+1, ... (that are missing in the solution)
+    std::map<Vec, int> new_law_ids;
 
     Builder(const std::vector<Region> &CRs, const pdaqp_tree_options &o, bool clipping, const Mat &lims)
         : CRs(CRs), o(o), nth(CRs[0].A.r), nz(CRs[0].z.c), nR(int(CRs.size())), clipping(clipping), lims(lims) {}
@@ -187,15 +198,18 @@ struct Builder {
     // solution is continuous. The laws are numbered as in pdaqp_tree_data (nf: number of feedbacks in the tree, fb_map: maps
     // to these, or -1). Pairs with nearly equal laws are sensitive to rounding: the hyperplane is moved by, approximately,
     // amp*eps when the laws are stored with precision eps. The least sensitive pair is selected. (nz: number of outputs)
-    void find_laws(int h, const std::vector<std::pair<int, int>> &neighbors, const std::vector<int> &fb_map, int nf, int nz,
+    // law_map[f*nz+k] is the law for output k of feedback f in the tree (-1 if it is not used in the tree)
+    void find_laws(int h, const std::vector<std::pair<int, int>> &neighbors, const std::vector<int> &law_map, int nf, int nz,
                    int laws[2], double &amp) const {
-        const double tol = 1e-8, *a = hps.col(h), b = a[nth];
+        const double tol = 1e-8;
         laws[0] = laws[1] = -1;
         amp = INFINITY;
         auto law = [&](int f, int k, Vec &x) { // returns the id (-1 if the law is not in the tree)
             const double *z = feedback(f).col(k);
             x.assign(z, z + nth + 1);
-            if (fb_map[f] >= 0) return fb_map[f] * nz + k;
+            const int id = law_map[size_t(f) * nz + k];
+            if (id >= 0 && lattice) x.assign(tree_laws.col(id), tree_laws.col(id) + nth + 1); // (might be from another feedback)
+            if (id >= 0) return id;
             if (!clipping) return -1;
             for (int l = 0; l < nth; l++) if (std::fabs(z[l]) > tol) return -1;
             for (int side = 0; side < 2; side++)
@@ -210,18 +224,45 @@ struct Builder {
         for (const auto &fg : neighbors)
             for (int k = 0; k < nz; k++) {
                 const int i = law(fg.first, k, li), j = law(fg.second, k, lj);
-                if (i < 0 || j < 0) continue;
-                double s = 0, err = 0, size = 0;
-                for (int l = 0; l < nth; l++) s += (li[l] - lj[l]) * a[l];
-                s /= dot(a, a, nth);
-                if (std::fabs(s) < 1e-12) continue;
-                for (int l = 0; l < nth; l++) err += std::fabs(li[l] - lj[l] - s * a[l]);
-                err += std::fabs(li[nth] - lj[nth] + s * b);
-                for (int l = 0; l <= nth; l++) size += std::fabs(li[l]) + std::fabs(lj[l]);
-                if (err / std::fabs(s) > tol || size / std::fabs(s) >= amp) continue;
-                amp = size / std::fabs(s);
-                laws[0] = s > 0 ? i : j; laws[1] = s > 0 ? j : i;
+                if (i >= 0 && j >= 0) try_laws(h, i, li.data(), j, lj.data(), tol, laws, amp);
             }
+    }
+    // Use the laws i and j for halfplane h if they are less sensitive than the current ones
+    void try_laws(int h, int i, const double *li, int j, const double *lj, double tol, int laws[2], double &amp) const {
+        const double *a = hps.col(h), b = a[nth];
+        double s = 0, err = 0, size = 0;
+        for (int l = 0; l < nth; l++) s += (li[l] - lj[l]) * a[l];
+        s /= dot(a, a, nth);
+        if (std::fabs(s) < 1e-12) return;
+        for (int l = 0; l < nth; l++) err += std::fabs(li[l] - lj[l] - s * a[l]);
+        err += std::fabs(li[nth] - lj[nth] + s * b);
+        for (int l = 0; l <= nth; l++) size += std::fabs(li[l]) + std::fabs(lj[l]);
+        if (err / std::fabs(s) > tol || size / std::fabs(s) >= amp) return;
+        amp = size / std::fabs(s);
+        laws[0] = s > 0 ? i : j; laws[1] = s > 0 ? j : i;
+    }
+    // As find_laws, but consider all pairs of laws for the same output in the tree (ids[k], including limits), where L
+    // contains the laws. The laws in a pair are equal after being projected on the complement of [a;-b] => only consider
+    // laws with almost the same value of a random linear function of the projection
+    void find_laws_in_tree(int h, const std::vector<std::vector<int>> &ids, const std::vector<Mat> &L, int laws[2], double &amp) const {
+        Vec v(hps.col(h), hps.col(h) + nth + 1), r(nth + 1);
+        v[nth] = -v[nth];
+        for (int l = 0; l <= nth; l++) r[l] = std::sin(12.9898 * (l + 1)) + 0.1; // (deterministic)
+        const double c = dot(r.data(), v.data(), nth + 1) / dot(v.data(), v.data(), nth + 1);
+        for (int l = 0; l <= nth; l++) r[l] -= c * v[l];
+        for (size_t k = 0; k < ids.size(); k++) {
+            const int n = L[k].c;
+            double max = 0;
+            for (double x : L[k].v) max = std::max(max, std::fabs(x));
+            std::vector<std::pair<double, int>> keys;
+            for (int i = 0; i < n; i++) keys.push_back({dot(L[k].col(i), r.data(), nth + 1), i});
+            std::sort(keys.begin(), keys.end());
+            for (int p = 0; p < n; p++)
+                for (int q = p + 1; q < n && keys[q].first - keys[p].first <= 1e-6 + 1e-8 * max; q++) {
+                    const int i = keys[p].second, j = keys[q].second;
+                    try_laws(h, ids[k][i], L[k].col(i), ids[k][j], L[k].col(j), 1e-8, laws, amp);
+                }
+        }
     }
 
     // Remove halfplanes that only have regions with the same feedback on both sides (halfplanes with regions on only
@@ -281,7 +322,7 @@ struct Builder {
             const double *a = hps.col(h), b = a[nth];
             const double slack = th_inside ? dot(a, th, nth) - b : 0.0, slack_w = w ? dot(a, w, nth) - b : 0.0;
             for (int s = 0; s < 2; s++) { // 0: above, 1: below
-                if (!is_root && !bit(s == 0 ? above : below, words, h, i)) continue;
+                if (!is_root && !lattice && !bit(s == 0 ? above : below, words, h, i)) continue; // (not exact with lattice)
                 const double sgn = s == 0 ? 1 : -1;
                 const double *pt = nullptr;
                 if (sgn * slack >= EPS_GAP) pt = th;
@@ -296,6 +337,26 @@ struct Builder {
                 if (pts[s]) std::copy_n(pt, nth, pts[s] + j * nth);
             }
         }
+    }
+
+    // Approximate classification of region i, where it only is seen as being on both sides of a halfplane if this holds for
+    // its extreme points along the axes. This does not require LPs for all pairs of regions and halfplanes
+    void classify_extreme_points(int i, char *const side[2]) const {
+        const Region &cr = CRs[i];
+        std::vector<Vec> points{cr.th};
+        Vec c(nth), x;
+        for (int l = 0; l < nth; l++)
+            for (double sgn : {1.0, -1.0}) {
+                std::fill(c.begin(), c.end(), 0.0);
+                c[l] = sgn;
+                if (solve_lp(c, cr.A, cr.b, x) == DAQP_EXIT_OPTIMAL) points.push_back(x);
+            }
+        for (int h = 0; h < nh; h++)
+            for (const Vec &p : points) {
+                const double slack = dot(hps.col(h), p.data(), nth) - hps(nth, h);
+                side[0][h] |= slack > 1e-7; side[1][h] |= slack < -1e-7;
+            }
+        for (const Facet &f : reg2hp[i]) { side[0][f.hp] = f.sign != 1; side[1][f.hp] = f.sign == 1; }
     }
 
     // Returns false if the callback stops the computations
@@ -319,7 +380,8 @@ struct Builder {
                     if (k == 0 && callback.stop(PDAQP_PHASE_TREE, 0, nR - i)) interrupted = true;
                     if (interrupted) return;
                     for (auto &x : s) std::fill(x.begin(), x.end(), 0);
-                    classify_region(workers[k]->ws, i, all, 0, true, nullptr, side, pts);
+                    if (lattice) classify_extreme_points(i, side);
+                    else classify_region(workers[k]->ws, i, all, 0, true, nullptr, side, pts);
                     for (int h = 0; h < nh; h++) {
                         block[0][h] |= uint64_t(s[0][h]) << (i & 63);
                         block[1][h] |= uint64_t(s[1][h]) << (i & 63);
@@ -373,6 +435,36 @@ struct Builder {
         }
     }
 
+    // Number of unsaturated laws in the regions in regs for which member(k) is true, and the sum of the weights of the regions
+    template <class Member>
+    int count_laws(Worker &w, const std::vector<int> &regs, Member member, double &weight) const {
+        if (w.law_stamp.empty()) w.law_stamp.assign(size_t(nfb) * nz, 0);
+        if (w.fb_stamp.empty()) w.fb_stamp.assign(nfb, 0);
+        const int stamp = ++w.stamp;
+        int n = 0;
+        weight = 0;
+        for (size_t k = 0; k < regs.size(); k++) {
+            if (!member(k)) continue;
+            weight += region_weights[regs[k]];
+            int &fb = w.fb_stamp[fb_ids[regs[k]]];
+            if (fb == stamp) continue;
+            fb = stamp;
+            for (int law : lattice->unsaturated_laws(fb_ids[regs[k]])) if (w.law_stamp[law] != stamp) { w.law_stamp[law] = stamp; n++; }
+        }
+        return n;
+    }
+    // Cost of a split when lattice expressions are used. The memory of the subtree for a cell with n laws is assumed to be
+    // proportional to n^3, and the time to log2(1+n), which is averaged with the weights of the regions. This can give long
+    // paths => split the laws evenly instead (balance) if the depth is too large, to limit the worst-case time
+    template <class Above, class Below>
+    double lattice_cost(Worker &w, const std::vector<int> &regs, Above is_above, Below is_below, bool balance) const {
+        double w1, w2;
+        const double n1 = count_laws(w, regs, is_above, w1), n2 = count_laws(w, regs, is_below, w2);
+        if (balance) return std::max(n1, n2);
+        const double time = w1 + w2 > 0 ? (w1 * std::log2(1 + n1) + w2 * std::log2(1 + n2)) / (w1 + w2) : 0;
+        return std::round(1e6 * (std::log2(n1 * n1 * n1 + n2 * n2 * n2 + 1e-9) + 0.5 * time)) / 1e6;
+    }
+
     Split split_node(int wid, const Node &node, bool parallel) {
         Worker &w = *workers[wid];
         if (w.fb_stamp.empty()) w.fb_stamp.assign(nfb, 0);
@@ -381,9 +473,15 @@ struct Builder {
         if (hp_ids.empty()) return out;
         const std::vector<int> &regs = node.regs;
         const bool is_root = node.branches.empty(), count_regions = nR == nfb && !clipping;
+        bool balance = false; // (compared with when the number of laws is halved in each split)
+        if (lattice) {
+            double unused;
+            const int n = count_laws(w, regs, [](size_t) { return true; }, unused);
+            balance = double(node.branches.size()) > std::log2(double(n_free_laws) / std::max(n, 1)) + 2;
+        }
 
         // Find the most promising halfplanes based on the classification of the full regions
-        std::vector<std::pair<int, int>> vals(hp_ids.size());
+        std::vector<std::pair<double, int>> vals(hp_ids.size());
         const int nt = parallel ? int(workers.size()) : 1;
         std::atomic<size_t> next{0};
         run_threads(nt > 1 && hp_ids.size() * regs.size() > 100000 ? nt : 1, [&](int t) {
@@ -391,24 +489,27 @@ struct Builder {
             if (wt.fb_stamp.empty()) wt.fb_stamp.assign(nfb, 0);
             for (size_t j; (j = next++) < hp_ids.size();) {
                 const uint64_t *ab = &above[size_t(hp_ids[j]) * words], *be = &below[size_t(hp_ids[j]) * words];
+                auto is_above = [&](size_t k) { return (ab[regs[k] >> 6] >> (regs[k] & 63)) & 1; };
+                auto is_below = [&](size_t k) { return (be[regs[k] >> 6] >> (regs[k] & 63)) & 1; };
+                if (lattice) { vals[j] = {lattice_cost(wt, regs, is_above, is_below, balance), int(j)}; continue; }
                 int na, nb, ua, ub;
-                count(wt, regs, prim_ids, [&](size_t k) { return (ab[regs[k] >> 6] >> (regs[k] & 63)) & 1; }, na, ua);
-                count(wt, regs, prim_ids, [&](size_t k) { return (be[regs[k] >> 6] >> (regs[k] & 63)) & 1; }, nb, ub);
+                count(wt, regs, prim_ids, is_above, na, ua);
+                count(wt, regs, prim_ids, is_below, nb, ub);
                 vals[j] = {count_regions ? std::max(na, nb) : std::max(ua, ub), int(j)};
             }
         });
-        const size_t nc = is_root || o.n_candidates <= 0 ? 0 : std::min(size_t(o.n_candidates), vals.size());
+        const size_t nc = (is_root && !lattice) || o.n_candidates <= 0 ? 0 : std::min(size_t(o.n_candidates), vals.size());
         if (nc > 0) {
             std::partial_sort(vals.begin(), vals.begin() + nc, vals.end());
             vals.resize(nc);
         } else {
-            const int best = std::min_element(vals.begin(), vals.end())->first;
+            const double best = std::min_element(vals.begin(), vals.end())->first;
             vals.erase(std::remove_if(vals.begin(), vals.end(), [&](auto &v) { return v.first != best; }), vals.end());
             if (vals.size() > 20) vals.resize(20);
         }
         std::vector<int> cands;
         for (const auto &v : vals) cands.push_back(hp_ids[v.second]);
-        if (is_root || vals[0].first <= 1) {
+        if (!lattice && (is_root || vals[0].first <= 1)) {
             out.hp = cands[0];
             for (int s = 0; s < 2; s++)
                 for (int i : regs) if (bit(s == 0 ? above : below, words, out.hp, i)) out.regs[s].push_back(i);
@@ -440,7 +541,7 @@ struct Builder {
                 }
         });
         // Break ties with several criteria
-        struct Score { int v[4]; };
+        struct Score { double v[4]; };
         std::vector<int> left(nj);
         std::vector<Score> scores(nj);
         std::iota(left.begin(), left.end(), 0);
@@ -452,13 +553,15 @@ struct Builder {
                 count(w, regs, fb_ids, member, dummy, uniq[s]);
             }
             for (size_t k = 0; k < n; k++) both += side[0][k * nj + j] && side[1][k * nj + j];
-            const int max_regs = std::max(n_s[0], n_s[1]);
-            const int main = count_regions ? max_regs : std::max(prim[0], prim[1]);
-            if (clipping) scores[j] = {{main, std::max(uniq[0], uniq[1]), both, max_regs}};
-            else scores[j] = {{main, both, max_regs, std::min(uniq[0], uniq[1])}};
+            const double max_regs = std::max(n_s[0], n_s[1]), max_uniq = std::max(uniq[0], uniq[1]);
+            const double main = lattice ? lattice_cost(w, regs, [&](size_t k) { return side[0][k * nj + j] != 0; },
+                                                       [&](size_t k) { return side[1][k * nj + j] != 0; }, balance)
+                              : count_regions ? max_regs : std::max(prim[0], prim[1]);
+            if (clipping || lattice) scores[j] = {{main, max_uniq, double(both), max_regs}};
+            else scores[j] = {{main, double(both), max_regs, double(std::min(uniq[0], uniq[1]))}};
         }
         for (int c = 0; c < 4 && left.size() > 1; c++) {
-            int best = INT_MAX;
+            double best = INFINITY;
             for (int j : left) best = std::min(best, scores[j].v[c]);
             left.erase(std::remove_if(left.begin(), left.end(), [&](int j) { return scores[j].v[c] != best; }), left.end());
         }
@@ -596,24 +699,13 @@ struct Builder {
 
     // Regions can overlap slightly => use the feedback of the region that covers most of the cell
     int dominating_feedback(const Node &node) const {
-        Vec bc, x, obj(nth + 1, 0.0), col(nth + 1);
+        Vec bc, x;
         const Mat Ac = cell_normals(node.branches, bc);
-        obj[nth] = -1;
         double best = -INFINITY;
         int best_reg = node.regs[0];
         for (int i : node.regs) {
-            Mat A(nth + 1, 0);
-            auto add = [&](const Mat &X) {
-                for (int k = 0; k < X.c; k++) { std::copy_n(X.col(k), nth, col.data()); col[nth] = 1; A.append_col(col.data()); }
-            };
-            add(Ac); add(CRs[i].A);
-            std::fill(col.begin(), col.end(), 0.0);
-            col[nth] = 1;
-            A.append_col(col.data());
-            Vec b = bc;
-            b.insert(b.end(), CRs[i].b.begin(), CRs[i].b.end());
-            b.push_back(1.0);
-            if (solve_lp(obj, A, b, x) == DAQP_EXIT_OPTIMAL && x[nth] > best) { best = x[nth]; best_reg = i; }
+            const double radius = largest_ball({{&Ac, &bc, Ac.c}, {&CRs[i].A, &CRs[i].b, CRs[i].A.c}}, x);
+            if (radius > best) { best = radius; best_reg = i; }
         }
         return fb_ids[best_reg];
     }
@@ -631,14 +723,47 @@ struct Builder {
         if (s.hp < 0) { s.leaf[0] = dominating_feedback(node); return s; }
         for (int c = 0; c < 2; c++) {
             const int nf = n_feedbacks(s.regs[c]);
-            if (nf < 2) s.leaf[c] = fb_ids[nf == 0 ? node.regs[0] : s.regs[c][0]];
-            else if (clipping || max_error > 0) {
-                std::vector<Branch> cell = node.branches;
-                add_branch(cell, {s.hp, c == 0 ? -1 : 1});
-                s.leaf[c] = compatible_feedback(workers[wid]->ws, s.regs[c], cell, s.wits[c]);
-            }
+            if (nf == 0 && lattice) { s.leaf[c] = EMPTY_LEAF; continue; }
+            if (nf < 2) { s.leaf[c] = fb_ids[nf == 0 ? node.regs[0] : s.regs[c][0]]; continue; }
+            if (!clipping && max_error <= 0 && !lattice) continue;
+            std::vector<Branch> cell = node.branches;
+            add_branch(cell, {s.hp, c == 0 ? -1 : 1});
+            if (clipping || max_error > 0) s.leaf[c] = compatible_feedback(workers[wid]->ws, s.regs[c], cell, s.wits[c]);
+            if (s.leaf[c] < 0) s.lattice[c] = lattice_leaf(wid, s.regs[c], cell, s.wits[c]);
         }
         return s;
+    }
+    // Lattice expressions that can be used in a cell (NULL if there are none)
+    std::unique_ptr<LatticeBuilder::Candidate> lattice_leaf(int wid, const std::vector<int> &regs, const std::vector<Branch> &cell,
+                                                            const Witnesses &wits) const {
+        if (!lattice) return nullptr;
+        auto c = std::make_unique<LatticeBuilder::Candidate>();
+        Vec bc;
+        const Mat Ac = cell_normals(cell, bc);
+        std::vector<const double *> points;
+        for (size_t k = 0; k < regs.size(); k++) points.push_back(wits.get(k, nth));
+        if (!lattice->find_leaf(workers[wid]->ws, regs, Ac, bc, points, *c)) return nullptr;
+        return c;
+    }
+    // Number of the leaf with the given lattice expressions
+    int leaf_id(LatticeBuilder::Candidate &c) {
+        std::vector<int> ids;
+        for (Mat &F : c.laws) {
+            const auto it = new_law_ids.emplace(F.v, int(new_laws.size()));
+            if (it.second) new_laws.push_back(std::move(F));
+            ids.push_back(nfb + it.first->second);
+        }
+        for (Lattice &l : c.leaf) renumber(l, [&](int j) { return j < nfb ? j : ids[j - nfb]; });
+        const auto it = lattice_ids.emplace(c.leaf, int(lattice_leaves.size()));
+        if (it.second) lattice_leaves.push_back(c.leaf);
+        return nfb + it.first->second;
+    }
+    template <class Map> static void renumber(Lattice &l, Map map) {
+        for (auto &t : l.terms) {
+            for (int &j : t) j = map(j);
+            std::sort(t.begin(), t.end());
+        }
+        std::sort(l.terms.begin(), l.terms.end());
     }
     static void add_branch(std::vector<Branch> &branches, Branch b) {
         if (std::find(branches.begin(), branches.end(), b) == branches.end()) branches.push_back(b);
@@ -650,9 +775,12 @@ struct Builder {
         const int next = int(hp_list.size());
         hp_list[node.id] = s.hp;
         child[node.id] = next;
-        for (int c = 0; c < 2; c++) { hp_list.push_back(s.leaf[c]); child.push_back(-1); }
         for (int c = 0; c < 2; c++) {
-            if (s.leaf[c] >= 0) continue;
+            if (s.lattice[c]) s.leaf[c] = leaf_id(*s.lattice[c]);
+            hp_list.push_back(s.leaf[c]); child.push_back(-1);
+        }
+        for (int c = 0; c < 2; c++) {
+            if (s.leaf[c] != -1) continue;
             Node n{next + c, std::move(s.regs[c]), node.branches, std::move(s.wits[c])};
             add_branch(n.branches, {s.hp, c == 0 ? -1 : 1});
             pending.push_back(std::move(n));
@@ -665,6 +793,7 @@ struct Builder {
         hp_list = {-1}; child = {-1};
         std::vector<int> all(nR);
         std::iota(all.begin(), all.end(), 0);
+        if (const auto c = lattice_leaf(0, all, {}, {})) { hp_list[0] = leaf_id(*c); return true; }
         std::vector<Node> pending;
         pending.push_back({0, std::move(all), {}, {}});
         const int nt = int(workers.size());
@@ -718,7 +847,7 @@ struct Builder {
     }
 
     // Convert the tree to a DAG where identical subtrees are shared, with the internal nodes in breadth-first order.
-    // Returns the root feedback if the root is a leaf (otherwise -1)
+    // Returns the root feedback if the root is a leaf (otherwise -1). Leaves without regions are replaced by their siblings
     int fold(std::vector<int> &hp_out, std::vector<int> &children) const {
         struct Key {
             int hp, l, r;
@@ -732,18 +861,20 @@ struct Builder {
                 return size_t(h ^ (h >> 31));
             }
         };
+        constexpr int EMPTY = INT_MIN;
         std::vector<int> canon(hp_list.size()); // >= 0: internal node, < 0: -1-feedback
         std::vector<Key> nodes;
         std::unordered_map<Key, int, Hash> ids;
         for (int i = int(hp_list.size()) - 1; i >= 0; i--) { // (children are stored after their parent)
-            if (child[i] < 0) { canon[i] = -1 - hp_list[i]; continue; }
+            if (child[i] < 0) { canon[i] = hp_list[i] == EMPTY_LEAF ? EMPTY : -1 - hp_list[i]; continue; }
             const Key key{hp_list[i], canon[child[i]], canon[child[i] + 1]};
-            if (key.l == key.r) { canon[i] = key.l; continue; }
+            if (key.l == key.r || key.r == EMPTY) { canon[i] = key.l; continue; }
+            if (key.l == EMPTY) { canon[i] = key.r; continue; }
             auto it = ids.emplace(key, int(nodes.size()));
             if (it.second) nodes.push_back(key);
             canon[i] = it.first->second;
         }
-        if (canon[0] < 0) return -1 - canon[0];
+        if (canon[0] < 0) return canon[0] == EMPTY ? INT_MAX : -1 - canon[0];
         std::vector<int> queue{canon[0]}, new_id(nodes.size(), -1);
         new_id[canon[0]] = 0;
         for (size_t k = 0; k < queue.size(); k++)
@@ -755,6 +886,71 @@ struct Builder {
             for (int c : {nodes[q].l, nodes[q].r}) children.push_back(c >= 0 ? new_id[c] : N - 1 - c);
         }
         return -1;
+    }
+
+    // Set the leaves in a folded tree with lattice expressions, and the (normalized) feedbacks that these use. The numbering
+    // does not depend on the order in which the nodes were processed. law_map is as in find_laws
+    Mat tree_laws;
+    void set_leaves(pdaqp_tree &tree, int root, std::vector<int> &law_map, const Mat &samples, int nt) const {
+        const int N = int(tree.hp_list.size());
+        std::vector<int> new_id(size_t(nfb) + lattice_leaves.size(), -1);
+        auto add_leaf = [&](int id) {
+            if (new_id[id] < 0) {
+                new_id[id] = int(tree.leaves.size());
+                tree.leaves.push_back(id < nfb ? lattice->single_law_leaf(id) : lattice_leaves[id - nfb]);
+            }
+            return new_id[id];
+        };
+        if (root >= 0) add_leaf(root);
+        for (int &c : tree.children) if (c >= N) c = N + add_leaf(c - N);
+        // Number the feedbacks: first the ones from the regions, and then the new ones (sorted by their elements)
+        std::vector<char> is_used(size_t(nfb) + new_laws.size(), 0);
+        for (const Leaf &leaf : tree.leaves) for (const Lattice &l : leaf) for (int f : l.laws()) is_used[f] = 1;
+        std::vector<int> fb_map(is_used.size(), -1);
+        int nf = 0;
+        tree.feedbacks = Mat(nth + 1, 0);
+        auto add_feedback = [&](int f, const Mat &z) {
+            if (!is_used[f]) return;
+            fb_map[f] = nf++;
+            for (int k = 0; k < nz; k++) tree.feedbacks.append_col(z.col(k));
+        };
+        for (int f = 0; f < nfb; f++) add_feedback(f, feedback(f));
+        for (const auto &x : new_law_ids) add_feedback(nfb + x.second, new_laws[x.second]); // (sorted)
+        for (const Leaf &leaf : tree.leaves)
+            for (int k = 0; k < nz; k++) for (int f : leaf[k].laws()) if (f < nfb) law_map[size_t(f) * nz + k] = fb_map[f] * nz + k;
+        for (int f = 0; f < nfb; f++) { // (laws that are represented by another one)
+            const Leaf leaf = lattice->single_law_leaf(f);
+            for (int k = 0; k < nz; k++) law_map[size_t(f) * nz + k] = law_map[size_t(leaf[k].terms[0][0]) * nz + k];
+        }
+        for (Leaf &leaf : tree.leaves) for (Lattice &l : leaf) renumber(l, [&](int f) { return fb_map[f]; });
+        // Order the laws based on what is evaluated in each leaf
+        std::vector<std::vector<int>> points(tree.leaves.size());
+        for (int i = 0; i < samples.c; i++) {
+            int id = 0;
+            while (id < N) {
+                const double *a = hps.col(tree.hp_list[id]);
+                id = tree.children[2 * size_t(id) + (dot(a, samples.col(i), nth) <= a[nth])];
+            }
+            points[id - N].push_back(i);
+        }
+        order_leaves(tree.leaves, points, samples, tree.feedbacks, tree.clipping, nt);
+    }
+    // The laws (and limits) for each output that are used in the leaves
+    void laws_in_tree(const pdaqp_tree &tree, int nf, std::vector<std::vector<int>> &ids, std::vector<Mat> &laws) const {
+        ids.assign(nz, {}); laws.assign(nz, Mat(nth + 1, 0));
+        for (int k = 0; k < nz; k++) {
+            for (const Leaf &leaf : tree.leaves) for (int f : leaf[k].laws()) ids[k].push_back(f * nz + k);
+            std::sort(ids[k].begin(), ids[k].end());
+            ids[k].erase(std::unique(ids[k].begin(), ids[k].end()), ids[k].end());
+            for (int id : ids[k]) laws[k].append_col(tree_laws.col(id));
+            Vec x(nth + 1, 0.0);
+            for (int side = 0; side < 2 && clipping; side++) {
+                if (!(std::fabs(lims(k, side)) < 1e29)) continue;
+                x[nth] = lims(k, side);
+                ids[k].push_back((nf + side) * nz + k);
+                laws[k].append_col(x.data());
+            }
+        }
     }
 };
 
@@ -818,6 +1014,44 @@ void remove_invalid_laws(pdaqp_tree &t) {
     }
 }
 
+} // namespace pdaqp
+
+void pdaqp_tree::finalize() {
+    is_minmax.clear(); term_start.clear(); law_start.clear(); law_ids.clear();
+    if (!leaves.empty()) { term_start.push_back(0); law_start.push_back(0); }
+    for (const auto &leaf : leaves)
+        for (const pdaqp::Lattice &l : leaf) {
+            is_minmax.push_back(l.is_minmax);
+            for (const auto &t : l.terms) {
+                law_ids.insert(law_ids.end(), t.begin(), t.end());
+                law_start.push_back(int(law_ids.size()));
+            }
+            term_start.push_back(int(law_start.size()) - 1);
+        }
+    // Longest path from the root, where the nodes are processed after all of their parents
+    const int N = int(hp_list.size());
+    std::vector<int> n_parents(N, 0), level(N, 0), queue;
+    for (int c : children) if (c < N) n_parents[c]++;
+    worst_case_rows = 0;
+    auto visit_leaf = [&](int i, int n_halfplanes) {
+        int n = n_out + n_dual;
+        if (!leaves.empty()) { n = 0; for (const pdaqp::Lattice &l : leaves[i]) n += int(l.laws().size()); }
+        worst_case_rows = std::max(worst_case_rows, n_halfplanes + n);
+    };
+    if (N == 0) visit_leaf(0, 0);
+    else queue.push_back(0);
+    for (size_t k = 0; k < queue.size(); k++) {
+        const int i = queue[k];
+        for (int s = 0; s < 2; s++) {
+            const int c = children[2 * size_t(i) + s];
+            if (c >= N) { visit_leaf(c - N, level[i] + 1); continue; }
+            level[c] = std::max(level[c], level[i] + 1);
+            if (--n_parents[c] == 0) queue.push_back(c);
+        }
+    }
+}
+
+namespace pdaqp {
 void interior_point(Region &cr) {
     const int nth = cr.A.r, nc = cr.A.c;
     FeasWorkspace ws(nth, nc + 1, nth / 2.0);
@@ -829,7 +1063,7 @@ void interior_point(Region &cr) {
 
 pdaqp_status build_tree(const pdaqp_solution &sol, const pdaqp_tree_options &o, pdaqp_tree &tree) {
     if (sol.info.status != PDAQP_SOLVED) return sol.info.status;
-    if (sol.regions.empty()) return PDAQP_INVALID_INPUT;
+    if (sol.regions.empty() || o.lattice < 0 || o.lattice > 16) return PDAQP_INVALID_INPUT;
     const Problem &p = sol.prob;
     const int nth = tree.nth = p.nth, nz = tree.n_out = p.HinvF.c;
     const bool has_limits = std::any_of(p.out_lims.v.begin(), p.out_lims.v.end(), [](double l) { return std::fabs(l) < 1e29; });
@@ -875,7 +1109,7 @@ pdaqp_status build_tree(const pdaqp_solution &sol, const pdaqp_tree_options &o, 
         }
     };
     tree.halfplanes = Mat(nth + 1, 0);
-    if (CRs->size() == 1) { add_feedback((*CRs)[0].z); return PDAQP_SOLVED; }
+    if (CRs->size() == 1) { add_feedback((*CRs)[0].z); tree.finalize(); return PDAQP_SOLVED; }
 
     Builder b(*CRs, o, clipping, p.out_lims);
     b.find_halfplanes();
@@ -898,25 +1132,61 @@ pdaqp_status build_tree(const pdaqp_solution &sol, const pdaqp_tree_options &o, 
     int max_len = 0;
     for (const Region &cr : *CRs) max_len = std::max(max_len, cr.A.c);
     b.max_error = o.dual ? 0.0 : o.max_error;
-    for (int k = 0; k < nt; k++) b.workers.push_back(std::make_unique<Worker>(nth, std::max(250, 2 * max_len + 1)));
+    const bool use_lattice = o.lattice > 0 && !o.dual && !(b.max_error > 0);
+    for (int k = 0; k < nt; k++) b.workers.push_back(std::make_unique<Worker>(nth, std::max(use_lattice ? 400 : 250, 2 * max_len + 1)));
+    Mat samples;
+    if (use_lattice) {
+        std::vector<const Mat *> fbs;
+        for (int f = 0; f < b.nfb; f++) fbs.push_back(&b.feedback(f));
+        b.lattice = std::make_unique<LatticeBuilder>(*CRs, fbs, b.fb_ids, tree.clipping, o.lattice, o.max_rows, o.fb_tol, p);
+        samples = sample_parameters(*CRs, tree.mirror_id, nt, b.region_weights);
+        for (double &w : b.region_weights) w += 1e-3;
+        std::vector<int> all(b.nR);
+        std::iota(all.begin(), all.end(), 0);
+        double unused;
+        b.n_free_laws = b.count_laws(*b.workers[0], all, [](size_t) { return true; }, unused);
+    }
     if (!b.classify_full_regions() || !b.explore()) return PDAQP_INTERRUPTED;
 
     tree.depth = b.depth;
     const int root = b.fold(tree.hp_list, tree.children);
-    if (root >= 0) { add_feedback(b.feedback(root)); return PDAQP_SOLVED; }
-    // Only store halfplanes and feedbacks that are used
-    std::vector<int> hp_map(b.nh, -1), fb_map(b.nfb, -1);
     const int N = int(tree.hp_list.size());
+    std::vector<int> hp_map(b.nh, -1), law_map(size_t(b.nfb) * nz, -1);
     for (int h : tree.hp_list) hp_map[h] = 0;
-    for (int c : tree.children) if (c >= N) fb_map[c - N] = 0;
     int nf = 0;
-    for (int f = 0; f < b.nfb; f++) if (fb_map[f] >= 0) { fb_map[f] = nf++; add_feedback(b.feedback(f)); }
+    if (use_lattice) {
+        if (root == INT_MAX) return PDAQP_ERROR; // (all leaves are empty)
+        b.set_leaves(tree, root, law_map, samples, nt);
+        const Mat laws = std::move(tree.feedbacks);
+        tree.feedbacks = Mat();
+        nf = laws.c / nz;
+        for (int f = 0; f < nf; f++) {
+            Mat F(nth + 1, nz);
+            std::copy_n(laws.col(f * nz), F.v.size(), F.v.begin());
+            add_feedback(F);
+        }
+        b.tree_laws = laws;
+        if (root >= 0) { tree.finalize(); return PDAQP_SOLVED; }
+    } else {
+        if (root >= 0) { add_feedback(b.feedback(root)); tree.finalize(); return PDAQP_SOLVED; }
+        // Only store halfplanes and feedbacks that are used
+        std::vector<int> fb_map(b.nfb, -1);
+        for (int c : tree.children) if (c >= N) fb_map[c - N] = 0;
+        for (int f = 0; f < b.nfb; f++) if (fb_map[f] >= 0) { fb_map[f] = nf++; add_feedback(b.feedback(f)); }
+        for (int &c : tree.children) if (c >= N) c = N + fb_map[c - N];
+        for (int f = 0; f < b.nfb; f++) for (int k = 0; k < nz && fb_map[f] >= 0; k++) law_map[size_t(f) * nz + k] = fb_map[f] * nz + k;
+    }
+    // All laws in the tree (including limits) for each output, if lattice expressions are used
+    std::vector<std::vector<int>> law_ids;
+    std::vector<Mat> laws_k;
+    if (use_lattice) b.laws_in_tree(tree, nf, law_ids, laws_k);
     const auto neighbors = b.neighboring_feedbacks();
     for (int h = 0; h < b.nh; h++) {
         if (hp_map[h] < 0) continue;
         int laws[2];
         double amp;
-        b.find_laws(h, neighbors[h], fb_map, nf, nz, laws, amp);
+        b.find_laws(h, neighbors[h], law_map, nf, nz, laws, amp);
+        if (use_lattice && laws[0] < 0) b.find_laws_in_tree(h, law_ids, laws_k, laws, amp);
         tree.hp_laws.insert(tree.hp_laws.end(), laws, laws + 2);
         tree.hp_amps.push_back(amp);
         hp_map[h] = tree.halfplanes.c;
@@ -924,7 +1194,7 @@ pdaqp_status build_tree(const pdaqp_solution &sol, const pdaqp_tree_options &o, 
         denormalize(tree.halfplanes.col(tree.halfplanes.c - 1), sol.scaling, sol.center, 1);
     }
     for (int &h : tree.hp_list) h = hp_map[h];
-    for (int &c : tree.children) if (c >= N) c = N + fb_map[c - N];
+    tree.finalize();
     return PDAQP_SOLVED;
 }
 } // namespace pdaqp
